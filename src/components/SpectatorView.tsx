@@ -5,9 +5,11 @@ import { formatMoney } from '../data/currencies';
 import { CountdownGauge } from './CountdownGauge';
 import { auctionAudio } from '../utils/audio';
 import {
-  computeCountProgress,
+  computeAnchoredProgress,
   computeDiscreteStep,
+  createOrUpdateCountdownAnchor,
   subscribeSpectatorFeed,
+  type MonotonicCountdownAnchor,
 } from '../services/liveRoomService';
 
 interface SpectatorViewProps {
@@ -29,6 +31,8 @@ export function SpectatorView({
   const lastStepRef = useRef<number>(0);
   const lastResetRef = useRef<number>(0);
   const lastPhaseRef = useRef<string>('');
+  const countdownAnchorRef = useRef<MonotonicCountdownAnchor | null>(null);
+  const isInitialSnapRef = useRef<boolean>(true);
 
   useEffect(() => {
     auctionAudio.setEnabled(soundEnabled);
@@ -56,18 +60,34 @@ export function SpectatorView({
   // Connect directly via Firestore onSnapshot — no login required for spectators.
   // Reads strictly from public spectatorFeeds/{spectatorCode} (zero ownerCode or PII).
   useEffect(() => {
+    isInitialSnapRef.current = true;
+    countdownAnchorRef.current = null;
     const unsubscribe = subscribeSpectatorFeed(
       roomCode,
       (next) => {
+        const isInitial = isInitialSnapRef.current;
+        isInitialSnapRef.current = false;
+        const nextAnchor = createOrUpdateCountdownAnchor(
+          countdownAnchorRef.current,
+          next.phase,
+          next.isPaused,
+          next.resetPulseKey,
+          next.countStartedAtMs,
+          next.countPausedProgress,
+          next.settings.countStepSeconds,
+          isInitial,
+        );
+        countdownAnchorRef.current = nextAnchor;
+
         setWsConnected(true);
         setLoadError('');
         triggerAudioFromSnapshot(next);
         setSnapshot(next);
         setLiveCountProgress(
-          computeCountProgress(
+          computeAnchoredProgress(
+            nextAnchor,
             next.phase,
             next.isPaused,
-            next.countStartedAtMs,
             next.countPausedProgress,
             next.settings.countStepSeconds,
           ),
@@ -81,19 +101,20 @@ export function SpectatorView({
 
     return () => {
       unsubscribe();
+      countdownAnchorRef.current = null;
       setWsConnected(false);
     };
   }, [roomCode]);
 
-  // Smooth local 60fps 1-2-3 countdown derived from Firestore timestamp anchor (zero per-tick writes)
+  // Smooth local 60fps 1-2-3 countdown using monotonic anchor (immune to device clock skew)
   useEffect(() => {
     if (!snapshot) return;
     if (snapshot.phase !== 'bidding' || snapshot.isPaused || !snapshot.countStartedAtMs) {
       setLiveCountProgress(
-        computeCountProgress(
+        computeAnchoredProgress(
+          countdownAnchorRef.current,
           snapshot.phase,
           snapshot.isPaused,
-          snapshot.countStartedAtMs,
           snapshot.countPausedProgress,
           snapshot.settings.countStepSeconds,
         ),
@@ -103,10 +124,10 @@ export function SpectatorView({
 
     let rafId = 0;
     const tick = () => {
-      const progress = computeCountProgress(
+      const progress = computeAnchoredProgress(
+        countdownAnchorRef.current,
         snapshot.phase,
         snapshot.isPaused,
-        snapshot.countStartedAtMs,
         snapshot.countPausedProgress,
         snapshot.settings.countStepSeconds,
       );

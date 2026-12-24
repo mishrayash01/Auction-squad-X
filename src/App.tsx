@@ -32,13 +32,15 @@ import {
   recordLotOutcomeToCloud,
 } from './services/auctionCloudService';
 import {
-  computeCountProgress,
+  computeAnchoredProgress,
   computeDiscreteStep,
   computeSpectatorSyncSignature,
   createLiveRoom,
+  createOrUpdateCountdownAnchor,
   runHostRoomAction,
   subscribeHostRoom,
   syncSpectatorFeed,
+  type MonotonicCountdownAnchor,
 } from './services/liveRoomService';
 
 const LEGACY_STORAGE_KEY = 'draftblock_auction_v1';
@@ -57,6 +59,21 @@ interface ViewerRouteState {
   roomCode: string;
 }
 
+const ROUTE_MODE_STORAGE_KEY = 'squadx_route_mode';
+
+function saveRouteMode(mode: ViewerRouteState['mode']): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (mode === 'host') {
+      window.sessionStorage.setItem(ROUTE_MODE_STORAGE_KEY, 'host');
+    } else {
+      window.sessionStorage.removeItem(ROUTE_MODE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage error
+  }
+}
+
 function getInitialViewerRoute(): ViewerRouteState {
   if (typeof window === 'undefined') return { mode: 'hero', roomCode: '' };
   const params = new URLSearchParams(window.location.search);
@@ -67,6 +84,16 @@ function getInitialViewerRoute(): ViewerRouteState {
   }
   if (role === 'spectator' && room) {
     return { mode: 'spectator', roomCode: room };
+  }
+  if (role === 'host') {
+    return { mode: 'host', roomCode: '' };
+  }
+  try {
+    if (window.sessionStorage.getItem(ROUTE_MODE_STORAGE_KEY) === 'host') {
+      return { mode: 'host', roomCode: '' };
+    }
+  } catch {
+    // Ignore storage error
   }
   return { mode: 'hero', roomCode: '' };
 }
@@ -216,6 +243,11 @@ export default function App() {
   const finalizedRef = useRef<boolean>(false);
   const lastServerResetRef = useRef<number>(0);
   const lastServerPhaseRef = useRef<string>('');
+  const spectatorCodeRef = useRef<string | null>(spectatorCode);
+  const hostSpinLockRef = useRef<boolean>(false);
+  const pendingSpinRevealRef = useRef<{ playerId: string; untilMs: number } | null>(null);
+  const hostCountdownAnchorRef = useRef<MonotonicCountdownAnchor | null>(null);
+  const hostFirstSnapshotRef = useRef<boolean>(true);
   const keyHandlersRef = useRef<{
     startBidding: () => void;
     togglePause: () => void;
@@ -232,6 +264,10 @@ export default function App() {
     activeAuctionIdRef.current = activeAuctionId;
   }, [activeAuctionId]);
 
+  useEffect(() => {
+    spectatorCodeRef.current = spectatorCode;
+  }, [spectatorCode]);
+
   // Remove legacy global un-scoped storage key so one user's data can never leak to another user
   useEffect(() => {
     try {
@@ -241,12 +277,14 @@ export default function App() {
     }
   }, []);
 
-  // Keep host console gated behind Auctioneer Login; return signed-out hosts to Hero
+  // Keep host console gated behind Auctioneer Login; preserve host route across reloads
   useEffect(() => {
+    saveRouteMode(viewerRoute.mode);
     if (!authReady) return;
     if (viewerRoute.mode === 'login' && user) {
       setViewerRoute({ mode: 'host', roomCode: '' });
     } else if (viewerRoute.mode === 'host' && !user) {
+      saveRouteMode('hero');
       setViewerRoute({ mode: 'hero', roomCode: '' });
     }
   }, [authReady, user, viewerRoute.mode]);
@@ -464,7 +502,13 @@ export default function App() {
   const sendHostAction = useCallback(
     (action: string, payload: Record<string, unknown> = {}): boolean => {
       if (!roomCode || !user) return false;
-      void runHostRoomAction(user.uid, roomCode, action, payload).catch((err) => {
+      void runHostRoomAction(
+        user.uid,
+        roomCode,
+        action,
+        payload,
+        spectatorCodeRef.current,
+      ).catch((err) => {
         if (isQuotaExceededError(err)) {
           setRoomNotice(
             'Daily free-tier Firestore quota exceeded. Quota resets at midnight Pacific.',
@@ -489,16 +533,38 @@ export default function App() {
     [roomCode, user],
   );
 
-  // Subscribe Auctioneer to live Firestore room updates & mirror strictly public state to spectatorFeeds
+  // Subscribe Auctioneer to single-document live Firestore room updates (never tears down on spectatorCode update)
   useEffect(() => {
     if (!roomCode || !user || viewerRoute.mode !== 'host') return;
     const hostUid = user.uid;
+    hostFirstSnapshotRef.current = true;
 
     const unsubscribe = subscribeHostRoom(
       roomCode,
       (snap) => {
-        if (snap.spectatorCode && snap.spectatorCode !== spectatorCode) {
+        const isInitial = hostFirstSnapshotRef.current;
+        hostFirstSnapshotRef.current = false;
+
+        if (snap.spectatorCode && snap.spectatorCode !== spectatorCodeRef.current) {
+          spectatorCodeRef.current = snap.spectatorCode;
           setSpectatorCode(snap.spectatorCode);
+        }
+
+        // Ignore stale pre-reveal snapshots while host wheel is actively finishing
+        const pendingReveal = pendingSpinRevealRef.current;
+        if (hostSpinLockRef.current && snap.phase !== 'spinning') {
+          setPresence(snap.presence || []);
+          return;
+        }
+        if (pendingReveal) {
+          if (snap.currentPlayerId === pendingReveal.playerId && (snap.phase === 'spotlight' || snap.phase === 'bidding')) {
+            pendingSpinRevealRef.current = null;
+          } else if (Date.now() < pendingReveal.untilMs && (snap.phase === 'wheel' || snap.phase === 'spinning')) {
+            setPresence(snap.presence || []);
+            return;
+          } else {
+            pendingSpinRevealRef.current = null;
+          }
         }
 
         if (snap.resetPulseKey !== lastServerResetRef.current) {
@@ -516,6 +582,18 @@ export default function App() {
         }
         lastServerPhaseRef.current = snap.phase;
 
+        const nextAnchor = createOrUpdateCountdownAnchor(
+          hostCountdownAnchorRef.current,
+          snap.phase,
+          snap.isPaused,
+          snap.resetPulseKey,
+          snap.countStartedAtMs,
+          snap.countPausedProgress,
+          snap.settings.countStepSeconds,
+          isInitial,
+        );
+        hostCountdownAnchorRef.current = nextAnchor;
+
         setState({
           settings: snap.settings,
           players: snap.players,
@@ -529,10 +607,10 @@ export default function App() {
         });
         setRoomCountStartedAtMs(snap.countStartedAtMs ?? null);
         setRoomCountPausedProgress(snap.countPausedProgress ?? 0);
-        const liveProgress = computeCountProgress(
+        const liveProgress = computeAnchoredProgress(
+          nextAnchor,
           snap.phase,
           snap.isPaused,
-          snap.countStartedAtMs,
           snap.countPausedProgress,
           snap.settings.countStepSeconds,
         );
@@ -541,8 +619,8 @@ export default function App() {
         setIsPaused(snap.isPaused);
         setPresence(snap.presence || []);
 
-        // Mirror public-only snapshot (zero ownerCode, zero owner emails/names) to spectatorFeeds
-        const activeSpecCode = snap.spectatorCode || spectatorCode;
+        // Safety reconciliation mirror to public spectatorFeeds (zero ownerCode, zero owner emails/names)
+        const activeSpecCode = snap.spectatorCode || spectatorCodeRef.current;
         if (activeSpecCode) {
           const sig = computeSpectatorSyncSignature(snap);
           if (sig !== lastSpectatorSigRef.current) {
@@ -574,8 +652,9 @@ export default function App() {
 
     return () => {
       unsubscribe();
+      hostCountdownAnchorRef.current = null;
     };
-  }, [roomCode, user, viewerRoute.mode, spectatorCode]);
+  }, [roomCode, user, viewerRoute.mode]);
 
   const handleCreateRoom = async (): Promise<string | null> => {
     if (!user) {
@@ -684,15 +763,15 @@ export default function App() {
     }
   }, []);
 
-  // Smooth local 60fps 1-2-3 countdown in live Firestore room mode (zero per-tick writes).
+  // Smooth local 60fps 1-2-3 countdown using monotonic anchor (immune to device clock skew).
   // The authenticated Auctioneer client finalizes the lot atomically when progress reaches 3.
   useEffect(() => {
     if (!roomCode || !user || viewerRoute.mode !== 'host') return;
     if (state.phase !== 'bidding' || isPaused || !roomCountStartedAtMs) {
-      const clamped = computeCountProgress(
+      const clamped = computeAnchoredProgress(
+        hostCountdownAnchorRef.current,
         state.phase,
         isPaused,
-        roomCountStartedAtMs,
         roomCountPausedProgress,
         state.settings.countStepSeconds,
       );
@@ -704,10 +783,10 @@ export default function App() {
     const lotFinalizeKey = `${roomCode}:${state.lotCounter}:${state.currentPlayerId}:${resetPulseKey}`;
     let rafId = 0;
     const tick = () => {
-      const progress = computeCountProgress(
+      const progress = computeAnchoredProgress(
+        hostCountdownAnchorRef.current,
         stateRef.current.phase,
         false,
-        roomCountStartedAtMs,
         roomCountPausedProgress,
         stateRef.current.settings.countStepSeconds,
       );
@@ -1018,20 +1097,19 @@ export default function App() {
 
   // --- Live Auction Handlers ---
   const handleSpinStart = (targetPlayerId?: string) => {
-    if (roomCode) {
-      sendHostAction('spin:start', targetPlayerId ? { targetPlayerId } : {});
-      return;
-    }
+    hostSpinLockRef.current = true;
+    pendingSpinRevealRef.current = null;
     resetLocalCounterToZero();
     setIsPaused(false);
     setState((prev) => ({ ...prev, phase: 'spinning' }));
+    if (roomCode) {
+      sendHostAction('spin:start', targetPlayerId ? { targetPlayerId } : {});
+    }
   };
 
   const handleSpinEnd = (selectedPlayer: Player) => {
-    if (roomCode) {
-      sendHostAction('spin:complete', { playerId: selectedPlayer.id });
-      return;
-    }
+    hostSpinLockRef.current = false;
+    pendingSpinRevealRef.current = { playerId: selectedPlayer.id, untilMs: Date.now() + 3000 };
     resetLocalCounterToZero();
     setIsPaused(false);
     setState((prev) => ({
@@ -1043,6 +1121,9 @@ export default function App() {
       bidHistory: [],
       lotCounter: prev.lotCounter + 1,
     }));
+    if (roomCode) {
+      sendHostAction('spin:complete', { playerId: selectedPlayer.id, player: selectedPlayer });
+    }
   };
 
   const handleStartBidding = () => {
@@ -1132,7 +1213,7 @@ export default function App() {
 
   const handleTogglePause = () => {
     if (roomCode) {
-      sendHostAction('bidding:pause', { paused: !isPaused });
+      sendHostAction('bidding:pause', { paused: !isPaused, currentProgress: countRef.current });
       return;
     }
     setIsPaused((p) => !p);
@@ -1157,6 +1238,8 @@ export default function App() {
   };
 
   const handleReturnToWheel = () => {
+    hostSpinLockRef.current = false;
+    pendingSpinRevealRef.current = null;
     if (roomCode) {
       sendHostAction('wheel:return');
       return;
@@ -1494,6 +1577,15 @@ export default function App() {
           setViewerRoute({ mode: 'hero', roomCode: '' });
         }}
       />
+    );
+  }
+
+  // While restoring persisted host auth session on reload, avoid flashing Hero
+  if (viewerRoute.mode === 'host' && !authReady) {
+    return (
+      <div className="min-h-screen bg-[#D9D7D4] flex items-center justify-center text-sm text-slate-600">
+        Restoring your auction console...
+      </div>
     );
   }
 

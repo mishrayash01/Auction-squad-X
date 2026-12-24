@@ -16,6 +16,7 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  persistenceReady,
   testConnection,
 } from '../firebase';
 
@@ -156,17 +157,26 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState<string>('');
 
   useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
     void testConnection();
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (nextUser) {
-        void upsertUserProfile(nextUser).catch((err) => {
-          console.error('Failed to sync user profile:', err);
-        });
-      }
+    void persistenceReady.finally(() => {
+      if (!active) return;
+      unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+        if (!active) return;
+        setUser(nextUser);
+        setAuthReady(true);
+        if (nextUser) {
+          void upsertUserProfile(nextUser).catch((err) => {
+            console.error('Failed to sync user profile:', err);
+          });
+        }
+      });
     });
-    return unsubscribe;
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
   const signInWithGoogle = useCallback(async (): Promise<User | null> => {

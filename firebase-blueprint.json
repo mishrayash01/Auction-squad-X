@@ -417,7 +417,7 @@
     },
     "LiveRoom": {
       "title": "LiveRoom",
-      "description": "Real-time multi-device auction room keyed by the private Owner Room Code. Stores compact stage state and deterministic countdown anchors (no per-tick writes).",
+      "description": "Single-document real-time multi-device auction room keyed by the private Owner Room Code. Stores compact bounded roster, teams, bids, presence, and countdown anchors for single-listener sub-200ms sync.",
       "type": "object",
       "properties": {
         "ownerCode": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
@@ -437,6 +437,10 @@
         "spinNonce": { "type": "number" },
         "playerCount": { "type": "number" },
         "teamCount": { "type": "number" },
+        "players": { "type": "array", "maxItems": 250 },
+        "teams": { "type": "array", "maxItems": 32 },
+        "bidHistory": { "type": "array", "maxItems": 20 },
+        "presence": { "type": "array", "maxItems": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -444,62 +448,9 @@
         "ownerCode", "spectatorCode", "hostUid", "settings", "phase",
         "currentBid", "lotCounter", "countPausedProgress", "isPaused",
         "resetPulseKey", "spinNonce", "playerCount", "teamCount",
+        "players", "teams", "bidHistory", "presence",
         "createdAt", "updatedAt"
       ]
-    },
-    "LiveRoomPlayer": {
-      "title": "LiveRoomPlayer",
-      "description": "Single player in a live room subcollection.",
-      "type": "object",
-      "properties": {
-        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
-        "role": { "type": "string", "minLength": 1, "maxLength": 40 },
-        "basePrice": { "type": "number" },
-        "status": { "type": "string", "enum": ["available", "sold", "unsold"] },
-        "soldPrice": { "type": "number" },
-        "soldToTeamId": { "type": "string", "maxLength": 128 },
-        "lotNumber": { "type": "number" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["hostUid", "name", "role", "basePrice", "status", "updatedAt"]
-    },
-    "LiveRoomTeam": {
-      "title": "LiveRoomTeam",
-      "description": "Single participating team in a live room subcollection.",
-      "type": "object",
-      "properties": {
-        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 50 },
-        "code": { "type": "string", "minLength": 1, "maxLength": 4, "pattern": "^[A-Z0-9]+$" },
-        "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
-        "startingBudget": { "type": "number" },
-        "remainingBudget": { "type": "number" },
-        "claimed": { "type": "boolean" },
-        "ownerDisplayName": { "type": "string", "maxLength": 60 },
-        "lastSeenAtMs": { "type": "number" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["hostUid", "name", "code", "color", "startingBudget", "remainingBudget", "claimed", "updatedAt"]
-    },
-    "LiveRoomBid": {
-      "title": "LiveRoomBid",
-      "description": "Append-only live bid entry inside a live room.",
-      "type": "object",
-      "properties": {
-        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "playerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "teamId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "teamName": { "type": "string", "minLength": 1, "maxLength": 50 },
-        "teamCode": { "type": "string", "minLength": 1, "maxLength": 4 },
-        "teamColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
-        "amount": { "type": "number" },
-        "lotNumber": { "type": "number" },
-        "resetFromCount": { "type": "number" },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["hostUid", "playerId", "teamId", "teamName", "teamCode", "teamColor", "amount", "lotNumber", "resetFromCount", "createdAtMs", "createdAt"]
     },
     "SpectatorFeed": {
       "title": "SpectatorFeed",
@@ -562,19 +513,7 @@
     },
     "/liveRooms/{ownerCode}": {
       "schema": { "$ref": "#/entities/LiveRoom" },
-      "description": "Real-time multi-device auction room state keyed by private Owner Room Code (list disabled)."
-    },
-    "/liveRooms/{ownerCode}/players/{playerId}": {
-      "schema": { "$ref": "#/entities/LiveRoomPlayer" },
-      "description": "Live player pool subcollection for an active room."
-    },
-    "/liveRooms/{ownerCode}/teams/{teamId}": {
-      "schema": { "$ref": "#/entities/LiveRoomTeam" },
-      "description": "Live participating teams subcollection for an active room."
-    },
-    "/liveRooms/{ownerCode}/bids/{bidId}": {
-      "schema": { "$ref": "#/entities/LiveRoomBid" },
-      "description": "Append-only live bid stream subcollection for an active room."
+      "description": "Single-document real-time multi-device auction room state keyed by private Owner Room Code (list disabled)."
     },
     "/spectatorFeeds/{spectatorCode}": {
       "schema": { "$ref": "#/entities/SpectatorFeed" },

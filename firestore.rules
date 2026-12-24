@@ -425,6 +425,7 @@ service cloud.firestore {
           'ownerCode', 'spectatorCode', 'hostUid', 'settings', 'phase',
           'currentBid', 'lotCounter', 'countPausedProgress', 'isPaused',
           'resetPulseKey', 'spinNonce', 'playerCount', 'teamCount',
+          'players', 'teams', 'bidHistory', 'presence',
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
@@ -432,7 +433,8 @@ service cloud.firestore {
           'currentPlayerId', 'currentBid', 'leadingTeamId', 'lotCounter',
           'countStartedAtMs', 'countPausedProgress', 'isPaused',
           'resetPulseKey', 'spinTargetPlayerId', 'spinNonce',
-          'playerCount', 'teamCount', 'createdAt', 'updatedAt'
+          'playerCount', 'teamCount', 'players', 'teams', 'bidHistory',
+          'presence', 'createdAt', 'updatedAt'
         ])
         && data.ownerCode == ownerCode
         && isValidRoomCode(data.ownerCode)
@@ -451,61 +453,14 @@ service cloud.firestore {
         && data.resetPulseKey is number && data.resetPulseKey >= 0 && data.resetPulseKey <= 1000000
         && (!('spinTargetPlayerId' in data) || data.spinTargetPlayerId == null || (data.spinTargetPlayerId is string && data.spinTargetPlayerId.size() <= 128))
         && data.spinNonce is number && data.spinNonce >= 0 && data.spinNonce <= 1000000
-        && data.playerCount is number && data.playerCount >= 0 && data.playerCount <= 500
-        && data.teamCount is number && data.teamCount >= 0 && data.teamCount <= 32
+        && data.players is list && data.players.size() <= 250
+        && data.teams is list && data.teams.size() <= 32
+        && data.bidHistory is list && data.bidHistory.size() <= 20
+        && data.presence is list && data.presence.size() <= 32
+        && data.playerCount is number && data.playerCount >= 0 && data.playerCount <= 250 && data.playerCount == data.players.size()
+        && data.teamCount is number && data.teamCount >= 0 && data.teamCount <= 32 && data.teamCount == data.teams.size()
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
-    }
-
-    function isLiveRoomHost(ownerCode) {
-      return isSignedIn()
-        && exists(/databases/$(database)/documents/liveRooms/$(ownerCode))
-        && get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.hostUid == request.auth.uid;
-    }
-
-    function isValidLiveRoomPlayer(data) {
-      return data.keys().hasAll(['hostUid', 'name', 'role', 'basePrice', 'status', 'updatedAt'])
-        && data.keys().hasOnly(['hostUid', 'name', 'role', 'basePrice', 'status', 'soldPrice', 'soldToTeamId', 'lotNumber', 'updatedAt'])
-        && isValidId(data.hostUid)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
-        && data.role is string && data.role.size() >= 1 && data.role.size() <= 40
-        && data.basePrice is number && data.basePrice >= 0 && data.basePrice <= 1000000000
-        && data.status in ['available', 'sold', 'unsold']
-        && (!('soldPrice' in data) || data.soldPrice == null || (data.soldPrice is number && data.soldPrice >= 0 && data.soldPrice <= 10000000000))
-        && (!('soldToTeamId' in data) || data.soldToTeamId == null || (data.soldToTeamId is string && data.soldToTeamId.size() <= 128))
-        && (!('lotNumber' in data) || data.lotNumber == null || (data.lotNumber is number && data.lotNumber >= 0 && data.lotNumber <= 10000))
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidLiveRoomTeam(data) {
-      return data.keys().hasAll(['hostUid', 'name', 'code', 'color', 'startingBudget', 'remainingBudget', 'claimed', 'updatedAt'])
-        && data.keys().hasOnly(['hostUid', 'name', 'code', 'color', 'startingBudget', 'remainingBudget', 'claimed', 'ownerDisplayName', 'lastSeenAtMs', 'updatedAt'])
-        && isValidId(data.hostUid)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 50
-        && data.code is string && data.code.size() >= 1 && data.code.size() <= 4 && data.code.matches('^[A-Z0-9]+$')
-        && data.color is string && data.color.size() == 7 && data.color.matches('^#[0-9A-Fa-f]{6}$')
-        && data.startingBudget is number && data.startingBudget >= 1 && data.startingBudget <= 10000000000
-        && data.remainingBudget is number && data.remainingBudget >= 0 && data.remainingBudget <= 10000000000
-        && data.claimed is bool
-        && (!('ownerDisplayName' in data) || data.ownerDisplayName == null || (data.ownerDisplayName is string && data.ownerDisplayName.size() <= 60))
-        && (!('lastSeenAtMs' in data) || data.lastSeenAtMs == null || (data.lastSeenAtMs is number && data.lastSeenAtMs >= 0))
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidLiveRoomBid(data) {
-      return data.keys().hasAll(['hostUid', 'playerId', 'teamId', 'teamName', 'teamCode', 'teamColor', 'amount', 'lotNumber', 'resetFromCount', 'createdAtMs', 'createdAt'])
-        && data.keys().hasOnly(['hostUid', 'playerId', 'teamId', 'teamName', 'teamCode', 'teamColor', 'amount', 'lotNumber', 'resetFromCount', 'createdAtMs', 'createdAt'])
-        && isValidId(data.hostUid)
-        && isValidId(data.playerId)
-        && isValidId(data.teamId)
-        && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 50
-        && data.teamCode is string && data.teamCode.size() >= 1 && data.teamCode.size() <= 4
-        && data.teamColor is string && data.teamColor.size() == 7 && data.teamColor.matches('^#[0-9A-Fa-f]{6}$')
-        && data.amount is number && data.amount >= 0 && data.amount <= 10000000000
-        && data.lotNumber is number && data.lotNumber >= 0 && data.lotNumber <= 10000
-        && data.resetFromCount is number && data.resetFromCount >= 0 && data.resetFromCount <= 3
-        && data.createdAtMs is number && data.createdAtMs >= 0
-        && data.createdAt is timestamp;
     }
 
     function isValidSpectatorFeed(data, spectatorCode) {
@@ -540,7 +495,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // --- Live Rooms (Keyed by Private Owner Room Code; list disabled to prevent enumeration) ---
+    // --- Live Rooms (Single hot doc keyed by Private Owner Room Code; list disabled) ---
     match /liveRooms/{ownerCode} {
       allow get: if isValidRoomCode(ownerCode);
       allow list: if false;
@@ -566,13 +521,22 @@ service cloud.firestore {
             existing().phase == 'bidding'
             && incoming().phase == 'bidding'
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'currentBid', 'leadingTeamId', 'countStartedAtMs',
+              'currentBid', 'leadingTeamId', 'bidHistory', 'countStartedAtMs',
               'countPausedProgress', 'isPaused', 'resetPulseKey', 'updatedAt'
             ])
             && incoming().leadingTeamId is string
-            && incoming().leadingTeamId != existing().leadingTeamId
+            && incoming().leadingTeamId.size() >= 1
             && (
-              (existing().leadingTeamId == null && incoming().currentBid >= 0)
+              !('leadingTeamId' in existing())
+              || existing().leadingTeamId == null
+              || existing().leadingTeamId == ''
+              || incoming().leadingTeamId != existing().leadingTeamId
+            )
+            && (
+              (
+                (!('leadingTeamId' in existing()) || existing().leadingTeamId == null || existing().leadingTeamId == '')
+                && incoming().currentBid >= 0
+              )
               || incoming().currentBid > existing().currentBid
             )
             && incoming().isPaused == false
@@ -580,88 +544,22 @@ service cloud.firestore {
             && incoming().resetPulseKey == existing().resetPulseKey + 1
           )
           ||
-          // Frictionless Owner Team Registration Counter (+1 strictly capped at maxTeams)
+          // Frictionless Owner Claim / Release / Self-Register (bounded to maxTeams)
           (
-            existing().settings.allowOwnerSelfRegister == true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['teamCount', 'updatedAt'])
-            && incoming().teamCount == existing().teamCount + 1
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'teams', 'presence', 'teamCount', 'updatedAt'
+            ])
             && incoming().teamCount <= existing().settings.maxTeams
+            && (
+              incoming().teamCount == existing().teamCount
+              || (
+                existing().settings.allowOwnerSelfRegister == true
+                && incoming().teamCount == existing().teamCount + 1
+              )
+            )
           )
         );
       allow delete: if isSignedIn() && isValidRoomCode(ownerCode) && existing().hostUid == request.auth.uid;
-
-      match /players/{playerId} {
-        allow get: if isValidRoomCode(ownerCode) && isValidId(playerId);
-        allow list: if isValidRoomCode(ownerCode);
-        allow create: if isValidRoomCode(ownerCode)
-          && isValidId(playerId)
-          && isLiveRoomHost(ownerCode)
-          && isValidLiveRoomPlayer(incoming())
-          && incoming().hostUid == request.auth.uid
-          && incoming().updatedAt == request.time;
-        allow update: if isValidRoomCode(ownerCode)
-          && isValidId(playerId)
-          && isLiveRoomHost(ownerCode)
-          && isValidLiveRoomPlayer(incoming())
-          && incoming().hostUid == existing().hostUid
-          && incoming().updatedAt == request.time;
-        allow delete: if isValidRoomCode(ownerCode) && isValidId(playerId) && isLiveRoomHost(ownerCode);
-      }
-
-      match /teams/{teamId} {
-        allow get: if isValidRoomCode(ownerCode) && isValidId(teamId);
-        allow list: if isValidRoomCode(ownerCode);
-        allow create: if isValidRoomCode(ownerCode)
-          && isValidId(teamId)
-          && isValidLiveRoomTeam(incoming())
-          && incoming().updatedAt == request.time
-          && (
-            (isLiveRoomHost(ownerCode) && incoming().hostUid == request.auth.uid)
-            ||
-            (
-              exists(/databases/$(database)/documents/liveRooms/$(ownerCode))
-              && get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.settings.allowOwnerSelfRegister == true
-              && get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.teamCount < get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.settings.maxTeams
-              && incoming().hostUid == get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.hostUid
-              && incoming().claimed == true
-              && incoming().startingBudget == get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.settings.defaultTeamBudget
-              && incoming().remainingBudget == get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.settings.defaultTeamBudget
-            )
-          );
-        allow update: if isValidRoomCode(ownerCode)
-          && isValidId(teamId)
-          && isValidLiveRoomTeam(incoming())
-          && incoming().hostUid == existing().hostUid
-          && incoming().updatedAt == request.time
-          && (
-            isLiveRoomHost(ownerCode)
-            ||
-            (
-              incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'ownerDisplayName', 'lastSeenAtMs', 'updatedAt'])
-              && (
-                (existing().claimed == false && incoming().claimed == true)
-                || (existing().claimed == true && incoming().claimed == false)
-              )
-            )
-          );
-        allow delete: if isValidRoomCode(ownerCode) && isValidId(teamId) && isLiveRoomHost(ownerCode);
-      }
-
-      match /bids/{bidId} {
-        allow get: if isValidRoomCode(ownerCode) && isValidId(bidId);
-        allow list: if isValidRoomCode(ownerCode);
-        allow create: if isValidRoomCode(ownerCode)
-          && isValidId(bidId)
-          && isValidLiveRoomBid(incoming())
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/liveRooms/$(ownerCode))
-          && incoming().hostUid == get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.hostUid
-          && get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.phase == 'bidding'
-          && incoming().playerId == get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.currentPlayerId
-          && incoming().amount >= get(/databases/$(database)/documents/liveRooms/$(ownerCode)).data.currentBid;
-        allow update: if false;
-        allow delete: if isValidRoomCode(ownerCode) && isValidId(bidId) && isLiveRoomHost(ownerCode);
-      }
     }
 
     // --- Public Read-Only Spectator Feeds (Separate Spectator Code; ZERO ownerCode or PII) ---

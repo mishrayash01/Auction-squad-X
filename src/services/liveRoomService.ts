@@ -1,19 +1,11 @@
 import {
-  collection,
-  deleteDoc,
   doc,
   getDoc,
-  getDocs,
-  increment,
-  limit,
   onSnapshot,
-  orderBy,
-  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -61,6 +53,96 @@ export type OwnerRoomLookupResult =
   | { kind: 'ok'; info: OwnerRoomInfo }
   | { kind: 'spectator_only'; message: string }
   | { kind: 'not_found'; message: string };
+
+/**
+ * Tracks a clock-skew-immune monotonic countdown anchor on each client.
+ * When a new bidding reset or resume arrives while connected, we anchor
+ * `performance.now()` locally so every phone/laptop runs the exact same
+ * 1-2-3 timer regardless of its system clock skew.
+ */
+export interface MonotonicCountdownAnchor {
+  key: string;
+  startPerfMs: number;
+  baseProgress: number;
+}
+
+export function createOrUpdateCountdownAnchor(
+  prev: MonotonicCountdownAnchor | null,
+  phase: AuctionPhase,
+  isPaused: boolean,
+  resetPulseKey: number,
+  countStartedAtMs: number | null | undefined,
+  countPausedProgress: number | undefined,
+  countStepSeconds: number,
+  isInitialSnapshot: boolean,
+): MonotonicCountdownAnchor | null {
+  if (phase !== 'bidding' || isPaused || !countStartedAtMs) {
+    return null;
+  }
+  const key = `${resetPulseKey}:${countStartedAtMs}:${Math.round((countPausedProgress ?? 0) * 1000)}`;
+  if (prev && prev.key === key) {
+    return prev;
+  }
+  const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const baseSaved = Math.min(3, Math.max(0, Number(countPausedProgress ?? 0)));
+  if (isInitialSnapshot) {
+    // Only on first join/reload mid-countdown do we seed elapsed time from timestamp
+    const stepMs = Math.max(500, countStepSeconds * 1000);
+    const seedElapsedMs = Math.min(3 * stepMs, Math.max(0, Date.now() - countStartedAtMs));
+    return {
+      key,
+      startPerfMs: perfNow - seedElapsedMs,
+      baseProgress: 0,
+    };
+  }
+  // Live update arriving on all devices simultaneously: start cleanly at baseSaved!
+  return {
+    key,
+    startPerfMs: perfNow,
+    baseProgress: baseSaved,
+  };
+}
+
+export function computeAnchoredProgress(
+  anchor: MonotonicCountdownAnchor | null,
+  phase: AuctionPhase,
+  isPaused: boolean,
+  countPausedProgress: number | undefined,
+  countStepSeconds: number,
+): number {
+  if (phase !== 'bidding') return 0;
+  if (isPaused || !anchor) {
+    return Math.min(3, Math.max(0, Number(countPausedProgress ?? 0)));
+  }
+  const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const stepMs = Math.max(500, countStepSeconds * 1000);
+  const elapsed = Math.max(0, perfNow - anchor.startPerfMs);
+  return Math.min(3, anchor.baseProgress + elapsed / stepMs);
+}
+
+export function computeCountProgress(
+  phase: AuctionPhase,
+  isPaused: boolean,
+  countStartedAtMs: number | null | undefined,
+  countPausedProgress: number | undefined,
+  countStepSeconds: number,
+  nowMs: number = Date.now(),
+): number {
+  if (phase !== 'bidding') return 0;
+  if (isPaused || !countStartedAtMs) {
+    return Math.min(3, Math.max(0, Number(countPausedProgress ?? 0)));
+  }
+  const stepMs = Math.max(500, countStepSeconds * 1000);
+  const elapsed = Math.max(0, nowMs - countStartedAtMs);
+  return Math.min(3, elapsed / stepMs);
+}
+
+export function computeDiscreteStep(progress: number): 0 | 1 | 2 | 3 {
+  if (progress >= 2.0) return 3;
+  if (progress >= 1.0) return 2;
+  if (progress > 0.04) return 1;
+  return 0;
+}
 
 function clampStr(value: unknown, maxLen: number, fallback: string): string {
   const trimmed = String(value ?? '').trim().slice(0, maxLen);
@@ -148,158 +230,46 @@ function generateRoomCode(length = 6): string {
   return code;
 }
 
-function buildPlayerDoc(hostUid: string, p: Player) {
-  return {
-    hostUid,
-    name: clampStr(p.name, 60, 'Player'),
-    role: clampStr(p.role, 40, 'Player'),
-    basePrice: clampNum(p.basePrice, 0, 1_000_000_000, 0),
-    status: (p.status === 'sold' || p.status === 'unsold' ? p.status : 'available') as Player['status'],
-    soldPrice:
-      p.status === 'sold' && typeof p.soldPrice === 'number'
-        ? clampNum(p.soldPrice, 0, 10_000_000_000, p.basePrice)
-        : null,
-    soldToTeamId: p.status === 'sold' && p.soldToTeamId ? sanitizeId(p.soldToTeamId, 't') : null,
-    lotNumber:
-      typeof p.lotNumber === 'number' && Number.isFinite(p.lotNumber)
-        ? Math.floor(clampNum(p.lotNumber, 0, 10_000, 0))
-        : null,
-    updatedAt: serverTimestamp(),
-  };
-}
-
-function buildTeamDoc(hostUid: string, t: Team, claimed = false, ownerDisplayName: string | null = null) {
-  const startingBudget = clampNum(t.startingBudget, 1, 10_000_000_000, 1000);
-  const remainingBudget = clampNum(t.remainingBudget, 0, 10_000_000_000, startingBudget);
-  return {
-    hostUid,
-    name: clampStr(t.name, 50, 'Team'),
-    code: sanitizeCode(t.code, t.name),
-    color: sanitizeColor(t.color),
-    startingBudget,
-    remainingBudget,
-    claimed,
-    ownerDisplayName: ownerDisplayName ? clampStr(ownerDisplayName, 60, 'Owner') : null,
-    lastSeenAtMs: claimed ? Date.now() : null,
-    updatedAt: serverTimestamp(),
-  };
-}
-
-function mapDocToPlayer(id: string, data: Record<string, unknown>): Player {
-  const status =
-    data.status === 'sold' || data.status === 'unsold' ? data.status : 'available';
-  const player: Player = {
-    id,
-    name: String(data.name ?? 'Player'),
-    role: String(data.role ?? 'Player'),
-    basePrice: Number(data.basePrice ?? 0),
-    status,
-  };
-  if (status === 'sold' && typeof data.soldPrice === 'number') {
-    player.soldPrice = data.soldPrice;
-  }
-  if (status === 'sold' && typeof data.soldToTeamId === 'string') {
-    player.soldToTeamId = data.soldToTeamId;
-  }
-  if (typeof data.lotNumber === 'number') {
-    player.lotNumber = data.lotNumber;
-  }
-  return player;
-}
-
-function mapDocToTeam(id: string, data: Record<string, unknown>): { team: Team; presence: TeamPresence } {
-  const claimed = Boolean(data.claimed);
-  return {
-    team: {
-      id,
-      name: String(data.name ?? 'Team'),
-      code: String(data.code ?? 'TM'),
-      color: String(data.color ?? '#047857'),
-      startingBudget: Number(data.startingBudget ?? 1000),
-      remainingBudget: Number(data.remainingBudget ?? 0),
-    },
-    presence: {
-      teamId: id,
-      claimed,
-      connected: claimed,
-      ...(typeof data.ownerDisplayName === 'string' && data.ownerDisplayName
-        ? { ownerDisplayName: data.ownerDisplayName }
-        : {}),
-    },
-  };
-}
-
-function mapDocToBid(id: string, data: Record<string, unknown>): BidEntry & { lotNumber: number; playerId: string } {
-  return {
-    id,
-    playerId: String(data.playerId ?? ''),
-    lotNumber: Number(data.lotNumber ?? 0),
-    teamId: String(data.teamId ?? ''),
-    teamName: String(data.teamName ?? 'Team'),
-    teamCode: String(data.teamCode ?? 'TM'),
-    teamColor: String(data.teamColor ?? '#047857'),
-    amount: Number(data.amount ?? 0),
-    timestamp: Number(data.createdAtMs ?? Date.now()),
-    resetFromCount: Number(data.resetFromCount ?? 0),
-  };
-}
-
-export function computeCountProgress(
-  phase: AuctionPhase,
-  isPaused: boolean,
-  countStartedAtMs: number | null | undefined,
-  countPausedProgress: number | undefined,
-  countStepSeconds: number,
-  nowMs: number = Date.now(),
-): number {
-  if (phase !== 'bidding') return 0;
-  if (isPaused || !countStartedAtMs) {
-    return Math.min(3, Math.max(0, Number(countPausedProgress ?? 0)));
-  }
-  const stepMs = Math.max(500, countStepSeconds * 1000);
-  const elapsed = Math.max(0, nowMs - countStartedAtMs);
-  return Math.min(3, elapsed / stepMs);
-}
-
-export function computeDiscreteStep(progress: number): 0 | 1 | 2 | 3 {
-  if (progress >= 2.0) return 3;
-  if (progress >= 1.0) return 2;
-  if (progress > 0.04) return 1;
-  return 0;
-}
-
-function buildPublicSpectatorPayload(
-  hostUid: string,
-  spectatorCode: string,
-  snapshot: RoomSnapshot,
-) {
-  const safeSettings = sanitizeSettings(snapshot.settings);
-  const compactPlayers = snapshot.players.slice(0, 250).map((p) => {
-    const out: Record<string, unknown> = {
-      id: p.id,
+function compactPlayerList(players: Player[]): Player[] {
+  return players.slice(0, 250).map((p) => {
+    const out: Player = {
+      id: sanitizeId(p.id, 'p'),
       name: clampStr(p.name, 60, 'Player'),
       role: clampStr(p.role, 40, 'Player'),
       basePrice: clampNum(p.basePrice, 0, 1_000_000_000, 0),
       status: p.status === 'sold' || p.status === 'unsold' ? p.status : 'available',
     };
-    if (p.status === 'sold' && typeof p.soldPrice === 'number') out.soldPrice = p.soldPrice;
-    if (p.status === 'sold' && p.soldToTeamId) out.soldToTeamId = p.soldToTeamId;
-    if (typeof p.lotNumber === 'number') out.lotNumber = p.lotNumber;
+    if (out.status === 'sold' && typeof p.soldPrice === 'number') {
+      out.soldPrice = clampNum(p.soldPrice, 0, 10_000_000_000, out.basePrice);
+    }
+    if (out.status === 'sold' && p.soldToTeamId) {
+      out.soldToTeamId = sanitizeId(p.soldToTeamId, 't');
+    }
+    if (typeof p.lotNumber === 'number' && Number.isFinite(p.lotNumber)) {
+      out.lotNumber = Math.floor(clampNum(p.lotNumber, 0, 10_000, 0));
+    }
     return out;
   });
+}
 
-  const compactTeams = snapshot.teams.slice(0, 32).map((t) => ({
-    id: t.id,
-    name: clampStr(t.name, 50, 'Team'),
-    code: sanitizeCode(t.code, t.name),
-    color: sanitizeColor(t.color),
-    startingBudget: clampNum(t.startingBudget, 1, 10_000_000_000, 1000),
-    remainingBudget: clampNum(t.remainingBudget, 0, 10_000_000_000, 0),
-  }));
+function compactTeamList(teams: Team[], maxTeams: number): Team[] {
+  return teams.slice(0, Math.min(32, maxTeams)).map((t) => {
+    const startingBudget = clampNum(t.startingBudget, 1, 10_000_000_000, 1000);
+    return {
+      id: sanitizeId(t.id, 't'),
+      name: clampStr(t.name, 50, 'Team'),
+      code: sanitizeCode(t.code, t.name),
+      color: sanitizeColor(t.color),
+      startingBudget,
+      remainingBudget: clampNum(t.remainingBudget, 0, 10_000_000_000, startingBudget),
+    };
+  });
+}
 
-  const compactBids = snapshot.bidHistory.slice(0, 20).map((b) => ({
-    id: b.id,
-    teamId: b.teamId,
+function compactBidList(bids: BidEntry[]): BidEntry[] {
+  return bids.slice(0, 20).map((b) => ({
+    id: sanitizeId(b.id, 'bid'),
+    teamId: sanitizeId(b.teamId, 't'),
     teamName: clampStr(b.teamName, 50, 'Team'),
     teamCode: sanitizeCode(b.teamCode),
     teamColor: sanitizeColor(b.teamColor),
@@ -307,18 +277,31 @@ function buildPublicSpectatorPayload(
     timestamp: Number(b.timestamp || Date.now()),
     resetFromCount: Math.floor(clampNum(b.resetFromCount, 0, 3, 0)),
   }));
+}
 
-  // Public presence contains zero names, emails, or ownerCode
-  const compactPresence = snapshot.presence.slice(0, 32).map((p) => ({
-    teamId: p.teamId,
-    claimed: Boolean(p.claimed),
-    connected: Boolean(p.connected),
-  }));
+function compactPresenceList(presence: TeamPresence[], includeNames: boolean): TeamPresence[] {
+  return presence.slice(0, 32).map((p) => {
+    const base: TeamPresence = {
+      teamId: sanitizeId(p.teamId, 't'),
+      claimed: Boolean(p.claimed),
+      connected: Boolean(p.connected),
+    };
+    if (includeNames && typeof p.ownerDisplayName === 'string' && p.ownerDisplayName.trim()) {
+      base.ownerDisplayName = clampStr(p.ownerDisplayName, 60, 'Owner');
+    }
+    return base;
+  });
+}
 
+function buildPublicSpectatorPayload(
+  hostUid: string,
+  spectatorCode: string,
+  snapshot: RoomSnapshot,
+) {
   return {
     spectatorCode,
     hostUid,
-    settings: safeSettings,
+    settings: sanitizeSettings(snapshot.settings),
     phase: snapshot.phase,
     currentPlayerId: snapshot.currentPlayerId ?? null,
     currentBid: clampNum(snapshot.currentBid, 0, 10_000_000_000, 0),
@@ -328,10 +311,11 @@ function buildPublicSpectatorPayload(
     countPausedProgress: Math.min(3, Math.max(0, Number(snapshot.countPausedProgress ?? 0))),
     isPaused: Boolean(snapshot.isPaused),
     resetPulseKey: Math.floor(clampNum(snapshot.resetPulseKey, 0, 1_000_000, 0)),
-    players: compactPlayers,
-    teams: compactTeams,
-    bidHistory: compactBids,
-    presence: compactPresence,
+    players: compactPlayerList(snapshot.players),
+    teams: compactTeamList(snapshot.teams, 32),
+    bidHistory: compactBidList(snapshot.bidHistory),
+    // Public presence contains zero names, emails, or ownerCode
+    presence: compactPresenceList(snapshot.presence, false),
     updatedAt: serverTimestamp(),
   };
 }
@@ -355,8 +339,58 @@ export function computeSpectatorSyncSignature(snapshot: RoomSnapshot): string {
   });
 }
 
+function mapRoomDocToSnapshot(
+  code: string,
+  data: Record<string, unknown>,
+  includeSpectatorCode: boolean,
+): RoomSnapshot {
+  const settings = sanitizeSettings(data.settings as AuctionSettings);
+  const phase = (data.phase as AuctionPhase) ?? 'wheel';
+  const countStartedAtMs =
+    typeof data.countStartedAtMs === 'number' ? data.countStartedAtMs : null;
+  const countPausedProgress = Number(data.countPausedProgress ?? 0);
+  const isPaused = Boolean(data.isPaused);
+  const players = Array.isArray(data.players) ? (data.players as Player[]) : [];
+  const teams = Array.isArray(data.teams) ? (data.teams as Team[]) : [];
+  const bidHistory = Array.isArray(data.bidHistory) ? (data.bidHistory as BidEntry[]) : [];
+  const presence = Array.isArray(data.presence) ? (data.presence as TeamPresence[]) : [];
+
+  return {
+    roomCode: code,
+    ...(includeSpectatorCode && typeof data.spectatorCode === 'string'
+      ? { spectatorCode: data.spectatorCode }
+      : {}),
+    settings,
+    players,
+    teams,
+    phase,
+    currentPlayerId: typeof data.currentPlayerId === 'string' ? data.currentPlayerId : null,
+    currentBid: Number(data.currentBid ?? 0),
+    leadingTeamId: typeof data.leadingTeamId === 'string' ? data.leadingTeamId : null,
+    bidHistory,
+    lotCounter: Number(data.lotCounter ?? 0),
+    countProgress: computeCountProgress(
+      phase,
+      isPaused,
+      countStartedAtMs,
+      countPausedProgress,
+      settings.countStepSeconds,
+    ),
+    countStartedAtMs,
+    countPausedProgress,
+    isPaused,
+    resetPulseKey: Number(data.resetPulseKey ?? 0),
+    serverTime: Date.now(),
+    presence,
+    spectatorCount: 0,
+    spinTargetPlayerId:
+      typeof data.spinTargetPlayerId === 'string' ? data.spinTargetPlayerId : null,
+    spinNonce: Number(data.spinNonce ?? 0),
+  };
+}
+
 async function pickUniqueCode(collectionName: 'liveRooms' | 'spectatorFeeds', exclude?: string): Promise<string> {
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 6; i++) {
     const candidate = generateRoomCode(6);
     if (candidate === exclude) continue;
     const snap = await getDoc(doc(db, collectionName, candidate));
@@ -377,52 +411,13 @@ export async function createLiveRoom(
   const spectatorCode = await pickUniqueCode('spectatorFeeds', ownerCode);
   const settings = sanitizeSettings(state.settings);
   const safePhase: AuctionPhase = state.phase === 'spinning' ? 'wheel' : state.phase;
-  const players = state.players.slice(0, 250);
-  const teams = state.teams.slice(0, Math.min(32, settings.maxTeams));
-
-  const roomRef = doc(db, 'liveRooms', ownerCode);
-  await setDoc(roomRef, {
-    ownerCode,
-    spectatorCode,
-    hostUid,
-    settings,
-    phase: safePhase,
-    currentPlayerId: state.currentPlayerId ? sanitizeId(state.currentPlayerId, 'p') : null,
-    currentBid: clampNum(state.currentBid, 0, 10_000_000_000, 0),
-    leadingTeamId: state.leadingTeamId ? sanitizeId(state.leadingTeamId, 't') : null,
-    lotCounter: Math.floor(clampNum(state.lotCounter, 0, 10_000, 0)),
-    countStartedAtMs: null,
-    countPausedProgress: 0,
-    isPaused: false,
-    resetPulseKey: 0,
-    spinTargetPlayerId: null,
-    spinNonce: 0,
-    playerCount: players.length,
-    teamCount: teams.length,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  // Write players & teams subcollections in safe chunks
-  const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-  for (const p of players) {
-    const pid = sanitizeId(p.id, 'p');
-    const pRef = doc(db, 'liveRooms', ownerCode, 'players', pid);
-    ops.push((b) => b.set(pRef, buildPlayerDoc(hostUid, p)));
-  }
-  for (const t of teams) {
-    const tid = sanitizeId(t.id, 't');
-    const tRef = doc(db, 'liveRooms', ownerCode, 'teams', tid);
-    ops.push((b) => b.set(tRef, buildTeamDoc(hostUid, t, false, null)));
-  }
-
-  for (let i = 0; i < ops.length; i += 300) {
-    const batch = writeBatch(db);
-    for (const op of ops.slice(i, i + 300)) {
-      op(batch);
-    }
-    await batch.commit();
-  }
+  const players = compactPlayerList(state.players);
+  const teams = compactTeamList(state.teams, settings.maxTeams);
+  const presence: TeamPresence[] = teams.map((t) => ({
+    teamId: t.id,
+    claimed: false,
+    connected: false,
+  }));
 
   const initialSnapshot: RoomSnapshot = {
     roomCode: ownerCode,
@@ -431,27 +426,55 @@ export async function createLiveRoom(
     players,
     teams,
     phase: safePhase,
-    currentPlayerId: state.currentPlayerId,
-    currentBid: state.currentBid,
-    leadingTeamId: state.leadingTeamId,
+    currentPlayerId: state.currentPlayerId ? sanitizeId(state.currentPlayerId, 'p') : null,
+    currentBid: clampNum(state.currentBid, 0, 10_000_000_000, 0),
+    leadingTeamId: state.leadingTeamId ? sanitizeId(state.leadingTeamId, 't') : null,
     bidHistory: [],
-    lotCounter: state.lotCounter,
+    lotCounter: Math.floor(clampNum(state.lotCounter, 0, 10_000, 0)),
     countProgress: 0,
     countStartedAtMs: null,
     countPausedProgress: 0,
     isPaused: false,
     resetPulseKey: 0,
     serverTime: Date.now(),
-    presence: teams.map((t) => ({ teamId: t.id, claimed: false, connected: false })),
+    presence,
     spectatorCount: 0,
     spinTargetPlayerId: null,
     spinNonce: 0,
   };
 
-  await setDoc(
-    doc(db, 'spectatorFeeds', spectatorCode),
-    buildPublicSpectatorPayload(hostUid, spectatorCode, initialSnapshot),
-  );
+  // Write both single-doc hot room and public spectator feed in parallel (2 writes total!)
+  await Promise.all([
+    setDoc(doc(db, 'liveRooms', ownerCode), {
+      ownerCode,
+      spectatorCode,
+      hostUid,
+      settings,
+      phase: safePhase,
+      currentPlayerId: initialSnapshot.currentPlayerId,
+      currentBid: initialSnapshot.currentBid,
+      leadingTeamId: initialSnapshot.leadingTeamId,
+      lotCounter: initialSnapshot.lotCounter,
+      countStartedAtMs: null,
+      countPausedProgress: 0,
+      isPaused: false,
+      resetPulseKey: 0,
+      spinTargetPlayerId: null,
+      spinNonce: 0,
+      playerCount: players.length,
+      teamCount: teams.length,
+      players,
+      teams,
+      bidHistory: [],
+      presence,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    setDoc(
+      doc(db, 'spectatorFeeds', spectatorCode),
+      buildPublicSpectatorPayload(hostUid, spectatorCode, initialSnapshot),
+    ),
+  ]);
 
   return { ownerCode, spectatorCode, snapshot: initialSnapshot };
 }
@@ -477,7 +500,7 @@ export async function syncSpectatorFeed(
   }
 }
 
-function subscribeRoomInternal(
+function subscribeSingleRoomDoc(
   ownerCode: string,
   includeSpectatorCode: boolean,
   onUpdate: (snapshot: RoomSnapshot) => void,
@@ -489,136 +512,25 @@ function subscribeRoomInternal(
     return () => {};
   }
 
-  let roomData: Record<string, unknown> | null = null;
-  let playersList: Player[] = [];
-  let teamsList: Team[] = [];
-  let presenceList: TeamPresence[] = [];
-  let rawBids: Array<BidEntry & { lotNumber: number; playerId: string }> = [];
-  let loadedRoom = false;
-  let loadedPlayers = false;
-  let loadedTeams = false;
-
-  const emitIfReady = () => {
-    if (!loadedRoom || !loadedPlayers || !loadedTeams || !roomData) return;
-    const settings = sanitizeSettings(roomData.settings as AuctionSettings);
-    const phase = (roomData.phase as AuctionPhase) ?? 'wheel';
-    const currentPlayerId =
-      typeof roomData.currentPlayerId === 'string' ? roomData.currentPlayerId : null;
-    const lotCounter = Number(roomData.lotCounter ?? 0);
-    const countStartedAtMs =
-      typeof roomData.countStartedAtMs === 'number' ? roomData.countStartedAtMs : null;
-    const countPausedProgress = Number(roomData.countPausedProgress ?? 0);
-    const isPaused = Boolean(roomData.isPaused);
-    const resetPulseKey = Number(roomData.resetPulseKey ?? 0);
-
-    const lotBids = currentPlayerId
-      ? rawBids
-          .filter((b) => b.playerId === currentPlayerId && b.lotNumber === lotCounter)
-          .sort((a, b) => b.timestamp - a.timestamp)
-          .map(({ lotNumber: _ln, playerId: _pid, ...entry }) => entry)
-      : [];
-
-    onUpdate({
-      roomCode: cleanCode,
-      ...(includeSpectatorCode && typeof roomData.spectatorCode === 'string'
-        ? { spectatorCode: roomData.spectatorCode }
-        : {}),
-      settings,
-      players: playersList,
-      teams: teamsList,
-      phase,
-      currentPlayerId,
-      currentBid: Number(roomData.currentBid ?? 0),
-      leadingTeamId: typeof roomData.leadingTeamId === 'string' ? roomData.leadingTeamId : null,
-      bidHistory: lotBids,
-      lotCounter,
-      countProgress: computeCountProgress(
-        phase,
-        isPaused,
-        countStartedAtMs,
-        countPausedProgress,
-        settings.countStepSeconds,
-      ),
-      countStartedAtMs,
-      countPausedProgress,
-      isPaused,
-      resetPulseKey,
-      serverTime: Date.now(),
-      presence: presenceList,
-      spectatorCount: 0,
-      spinTargetPlayerId:
-        typeof roomData.spinTargetPlayerId === 'string' ? roomData.spinTargetPlayerId : null,
-      spinNonce: Number(roomData.spinNonce ?? 0),
-    });
-  };
-
-  const unsubRoom = onSnapshot(
+  return onSnapshot(
     doc(db, 'liveRooms', cleanCode),
     (snap) => {
       if (!snap.exists()) {
         onError('This live room no longer exists. Create a new room to continue.');
         return;
       }
-      roomData = snap.data();
-      loadedRoom = true;
-      emitIfReady();
+      const data = snap.data();
+      // Gracefully ignore legacy rooms lacking embedded arrays
+      if (!Array.isArray(data.players) || !Array.isArray(data.teams)) {
+        onError('Please click Create Room to generate a fresh live room link.');
+        return;
+      }
+      onUpdate(mapRoomDocToSnapshot(cleanCode, data, includeSpectatorCode));
     },
     (err) => {
       onError(err.message || 'Lost connection to live room.');
     },
   );
-
-  const unsubPlayers = onSnapshot(
-    collection(db, 'liveRooms', cleanCode, 'players'),
-    (snap) => {
-      playersList = snap.docs
-        .map((d) => mapDocToPlayer(d.id, d.data()))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      loadedPlayers = true;
-      emitIfReady();
-    },
-    (err) => {
-      onError(err.message || 'Could not sync player roster.');
-    },
-  );
-
-  const unsubTeams = onSnapshot(
-    collection(db, 'liveRooms', cleanCode, 'teams'),
-    (snap) => {
-      const mapped = snap.docs
-        .map((d) => mapDocToTeam(d.id, d.data()))
-        .sort((a, b) => a.team.name.localeCompare(b.team.name));
-      teamsList = mapped.map((m) => m.team);
-      presenceList = mapped.map((m) => m.presence);
-      loadedTeams = true;
-      emitIfReady();
-    },
-    (err) => {
-      onError(err.message || 'Could not sync teams.');
-    },
-  );
-
-  const unsubBids = onSnapshot(
-    query(
-      collection(db, 'liveRooms', cleanCode, 'bids'),
-      orderBy('createdAtMs', 'desc'),
-      limit(25),
-    ),
-    (snap) => {
-      rawBids = snap.docs.map((d) => mapDocToBid(d.id, d.data()));
-      emitIfReady();
-    },
-    () => {
-      // Fallback: ignore if index still building or transient
-    },
-  );
-
-  return () => {
-    unsubRoom();
-    unsubPlayers();
-    unsubTeams();
-    unsubBids();
-  };
 }
 
 export function subscribeHostRoom(
@@ -626,7 +538,7 @@ export function subscribeHostRoom(
   onUpdate: (snapshot: RoomSnapshot) => void,
   onError: (message: string) => void,
 ): Unsubscribe {
-  return subscribeRoomInternal(ownerCode, true, onUpdate, onError);
+  return subscribeSingleRoomDoc(ownerCode, true, onUpdate, onError);
 }
 
 export function subscribeOwnerRoom(
@@ -634,7 +546,7 @@ export function subscribeOwnerRoom(
   onUpdate: (snapshot: RoomSnapshot) => void,
   onError: (message: string) => void,
 ): Unsubscribe {
-  return subscribeRoomInternal(ownerCode, false, onUpdate, onError);
+  return subscribeSingleRoomDoc(ownerCode, false, onUpdate, onError);
 }
 
 export function subscribeSpectatorFeed(
@@ -656,42 +568,7 @@ export function subscribeSpectatorFeed(
         return;
       }
       const data = snap.data();
-      const settings = sanitizeSettings(data.settings as AuctionSettings);
-      const phase = (data.phase as AuctionPhase) ?? 'wheel';
-      const countStartedAtMs =
-        typeof data.countStartedAtMs === 'number' ? data.countStartedAtMs : null;
-      const countPausedProgress = Number(data.countPausedProgress ?? 0);
-      const isPaused = Boolean(data.isPaused);
-      const players = Array.isArray(data.players) ? (data.players as Player[]) : [];
-      const teams = Array.isArray(data.teams) ? (data.teams as Team[]) : [];
-      const bidHistory = Array.isArray(data.bidHistory) ? (data.bidHistory as BidEntry[]) : [];
-      const presence = Array.isArray(data.presence) ? (data.presence as TeamPresence[]) : [];
-
-      onUpdate({
-        roomCode: cleanCode,
-        settings,
-        players,
-        teams,
-        phase,
-        currentPlayerId: typeof data.currentPlayerId === 'string' ? data.currentPlayerId : null,
-        currentBid: Number(data.currentBid ?? 0),
-        leadingTeamId: typeof data.leadingTeamId === 'string' ? data.leadingTeamId : null,
-        bidHistory,
-        lotCounter: Number(data.lotCounter ?? 0),
-        countProgress: computeCountProgress(
-          phase,
-          isPaused,
-          countStartedAtMs,
-          countPausedProgress,
-          settings.countStepSeconds,
-        ),
-        countStartedAtMs,
-        countPausedProgress,
-        isPaused,
-        resetPulseKey: Number(data.resetPulseKey ?? 0),
-        serverTime: Date.now(),
-        presence,
-      });
+      onUpdate(mapRoomDocToSnapshot(cleanCode, data, false));
     },
     (err) => {
       onError(err.message || 'Could not connect to live spectator feed.');
@@ -723,16 +600,19 @@ export async function fetchOwnerRoomInfo(code: string): Promise<OwnerRoomLookupR
 
   const data = roomSnap.data();
   const settings = sanitizeSettings(data.settings as AuctionSettings);
-  const teamsSnap = await getDocs(collection(db, 'liveRooms', cleanCode, 'teams'));
-  const teams: RoomTeamInfo[] = teamsSnap.docs
-    .map((d) => {
-      const t = d.data();
-      const claimed = Boolean(t.claimed);
+  const rawTeams = Array.isArray(data.teams) ? (data.teams as Team[]) : [];
+  const rawPresence = Array.isArray(data.presence) ? (data.presence as TeamPresence[]) : [];
+  const presenceMap = new Map(rawPresence.map((p) => [p.teamId, p]));
+
+  const teams: RoomTeamInfo[] = rawTeams
+    .map((t) => {
+      const p = presenceMap.get(t.id);
+      const claimed = Boolean(p?.claimed);
       return {
-        id: d.id,
-        name: String(t.name ?? 'Team'),
-        code: String(t.code ?? 'TM'),
-        color: String(t.color ?? '#047857'),
+        id: t.id,
+        name: t.name,
+        code: t.code,
+        color: t.color,
         remainingBudget: Number(t.remainingBudget ?? 0),
         claimed,
         connected: claimed,
@@ -772,92 +652,114 @@ export async function joinOwnerRoom(
   const roomRef = doc(db, 'liveRooms', cleanCode);
   const ownerDisplayName = clampStr(params.ownerName, 60, 'Team Owner');
 
-  // Option A: Claim a pre-added unclaimed team
-  if (params.teamId) {
-    const tid = sanitizeId(params.teamId, 't');
-    const teamRef = doc(db, 'liveRooms', cleanCode, 'teams', tid);
-    await runTransaction(db, async (tx) => {
-      const teamSnap = await tx.get(teamRef);
-      if (!teamSnap.exists()) {
-        throw new Error('Selected team no longer exists.');
-      }
-      if (teamSnap.data().claimed === true) {
-        throw new Error('This team slot is already claimed by another owner.');
-      }
-      tx.update(teamRef, {
-        claimed: true,
-        ownerDisplayName,
-        lastSeenAtMs: Date.now(),
-        updatedAt: serverTimestamp(),
-      });
-    });
-    return { teamId: tid };
-  }
-
-  // Option B: Self-register a brand-new team (atomic teamCount <= maxTeams)
-  const cleanName = clampStr(params.teamName, 50, '');
-  if (!cleanName) {
-    throw new Error('Enter your team name or pick an available team.');
-  }
-
-  const existingTeamsSnap = await getDocs(collection(db, 'liveRooms', cleanCode, 'teams'));
-  const duplicate = existingTeamsSnap.docs.find(
-    (d) => String(d.data().name ?? '').trim().toLowerCase() === cleanName.toLowerCase(),
-  );
-  if (duplicate) {
-    throw new Error('A team with that name is already in this room. Pick another name.');
-  }
-
-  const newTeamId = `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-  const newTeamRef = doc(db, 'liveRooms', cleanCode, 'teams', newTeamId);
-  const teamCode = sanitizeCode(params.teamCode, cleanName);
-  const teamColor = sanitizeColor(params.teamColor);
-
-  await runTransaction(db, async (tx) => {
+  // Single atomic read + write transaction on liveRooms/{ownerCode}
+  const assignedTeamId = await runTransaction(db, async (tx) => {
     const roomSnap = await tx.get(roomRef);
     if (!roomSnap.exists()) {
       throw new Error('Auction room not found.');
     }
     const r = roomSnap.data();
     const settings = sanitizeSettings(r.settings as AuctionSettings);
+    const teams = Array.isArray(r.teams) ? ([...(r.teams as Team[])]) : [];
+    const presence = Array.isArray(r.presence) ? ([...(r.presence as TeamPresence[])]) : [];
+
+    // Option A: Claim existing unclaimed team
+    if (params.teamId) {
+      const tid = sanitizeId(params.teamId, 't');
+      const teamExists = teams.some((t) => t.id === tid);
+      if (!teamExists) {
+        throw new Error('Selected team no longer exists.');
+      }
+      const pIdx = presence.findIndex((p) => p.teamId === tid);
+      if (pIdx >= 0 && presence[pIdx].claimed) {
+        throw new Error('This team slot is already claimed by another owner.');
+      }
+      const nextPresence =
+        pIdx >= 0
+          ? presence.map((p, i) =>
+              i === pIdx ? { teamId: tid, claimed: true, connected: true, ownerDisplayName } : p,
+            )
+          : [...presence, { teamId: tid, claimed: true, connected: true, ownerDisplayName }];
+
+      tx.update(roomRef, {
+        teams,
+        presence: compactPresenceList(nextPresence, true),
+        teamCount: teams.length,
+        updatedAt: serverTimestamp(),
+      });
+      return tid;
+    }
+
+    // Option B: Self-register a new team
+    const cleanName = clampStr(params.teamName, 50, '');
+    if (!cleanName) {
+      throw new Error('Enter your team name or pick an available team.');
+    }
     if (!settings.allowOwnerSelfRegister) {
       throw new Error('Self-registration is turned off. Please pick an unclaimed team.');
     }
-    const currentCount = Number(r.teamCount ?? 0);
-    if (currentCount >= settings.maxTeams) {
+    if (teams.length >= settings.maxTeams) {
       throw new Error(`Team limit reached (${settings.maxTeams} max).`);
     }
+    const duplicate = teams.some(
+      (t) => t.name.trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (duplicate) {
+      throw new Error('A team with that name is already in this room. Pick another name.');
+    }
 
-    tx.set(newTeamRef, {
-      hostUid: String(r.hostUid),
-      name: cleanName,
-      code: teamCode,
-      color: teamColor,
-      startingBudget: settings.defaultTeamBudget,
-      remainingBudget: settings.defaultTeamBudget,
-      claimed: true,
-      ownerDisplayName,
-      lastSeenAtMs: Date.now(),
-      updatedAt: serverTimestamp(),
-    });
+    const newTeamId = `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const nextTeams = compactTeamList(
+      [
+        ...teams,
+        {
+          id: newTeamId,
+          name: cleanName,
+          code: sanitizeCode(params.teamCode, cleanName),
+          color: sanitizeColor(params.teamColor),
+          startingBudget: settings.defaultTeamBudget,
+          remainingBudget: settings.defaultTeamBudget,
+        },
+      ],
+      settings.maxTeams,
+    );
+    const nextPresence = compactPresenceList(
+      [...presence, { teamId: newTeamId, claimed: true, connected: true, ownerDisplayName }],
+      true,
+    );
+
     tx.update(roomRef, {
-      teamCount: currentCount + 1,
+      teams: nextTeams,
+      presence: nextPresence,
+      teamCount: nextTeams.length,
       updatedAt: serverTimestamp(),
     });
+    return newTeamId;
   });
 
-  return { teamId: newTeamId };
+  return { teamId: assignedTeamId };
 }
 
 export async function leaveOwnerRoom(ownerCode: string, teamId: string): Promise<void> {
   const cleanCode = normalizeRoomCode(ownerCode);
   const tid = sanitizeId(teamId, 't');
-  const teamRef = doc(db, 'liveRooms', cleanCode, 'teams', tid);
-  await updateDoc(teamRef, {
-    claimed: false,
-    ownerDisplayName: null,
-    lastSeenAtMs: null,
-    updatedAt: serverTimestamp(),
+  const roomRef = doc(db, 'liveRooms', cleanCode);
+
+  await runTransaction(db, async (tx) => {
+    const roomSnap = await tx.get(roomRef);
+    if (!roomSnap.exists()) return;
+    const r = roomSnap.data();
+    const teams = Array.isArray(r.teams) ? (r.teams as Team[]) : [];
+    const presence = Array.isArray(r.presence) ? (r.presence as TeamPresence[]) : [];
+    const nextPresence = presence.map((p) =>
+      p.teamId === tid ? { teamId: tid, claimed: false, connected: false } : p,
+    );
+    tx.update(roomRef, {
+      teams,
+      presence: compactPresenceList(nextPresence, true),
+      teamCount: teams.length,
+      updatedAt: serverTimestamp(),
+    });
   });
 }
 
@@ -874,89 +776,111 @@ async function placeBidTransaction(
   }
 
   const roomRef = doc(db, 'liveRooms', cleanCode);
-  const teamRef = doc(db, 'liveRooms', cleanCode, 'teams', tid);
-  const playersSnap = await getDocs(collection(db, 'liveRooms', cleanCode, 'players'));
 
-  await runTransaction(db, async (tx) => {
-    const [roomSnap, teamSnap] = await Promise.all([tx.get(roomRef), tx.get(teamRef)]);
-    if (!roomSnap.exists()) {
-      throw new Error('Live room not found.');
-    }
-    if (!teamSnap.exists()) {
-      throw new Error('Team not found in this room.');
-    }
-    const r = roomSnap.data();
-    const t = teamSnap.data();
-    if (r.phase !== 'bidding') {
-      throw new Error('Bidding is not open right now.');
-    }
-    const currentPlayerId = typeof r.currentPlayerId === 'string' ? r.currentPlayerId : null;
-    if (!currentPlayerId) {
-      throw new Error('No player is currently on the block.');
-    }
-    const playerDoc = playersSnap.docs.find((d) => d.id === currentPlayerId);
-    if (!playerDoc) {
-      throw new Error('Current player not found.');
-    }
-    const basePrice = Number(playerDoc.data().basePrice ?? 0);
-    const settings = sanitizeSettings(r.settings as AuctionSettings);
-    const leadingTeamId = typeof r.leadingTeamId === 'string' ? r.leadingTeamId : null;
-    if (leadingTeamId === tid) {
-      throw new Error('Your team already holds the highest bid.');
-    }
-    const currentBid = Number(r.currentBid ?? 0);
-    const minAllowed = leadingTeamId === null ? basePrice : currentBid + settings.bidIncrement;
-    if (safeAmount < minAllowed) {
-      throw new Error(`Bid must be at least ${minAllowed}. Another team may have just bid.`);
-    }
-    const remainingBudget = Number(t.remainingBudget ?? 0);
-    if (safeAmount > remainingBudget) {
-      throw new Error('Insufficient remaining purse for this bid.');
-    }
-    if (settings.maxSquadSize > 0) {
-      const wonCount = playersSnap.docs.filter((d) => d.data().soldToTeamId === tid).length;
-      if (wonCount >= settings.maxSquadSize) {
-        throw new Error('Your squad is already full.');
+  // SINGLE atomic read + SINGLE atomic write (~50-150ms worldwide!)
+  try {
+    await runTransaction(db, async (tx) => {
+      const roomSnap = await tx.get(roomRef);
+      if (!roomSnap.exists()) {
+        throw new Error('Live room not found.');
       }
+      const r = roomSnap.data();
+      if (!Array.isArray(r.players) || !Array.isArray(r.teams)) {
+        throw new Error(
+          'This room uses an older format. Ask the auctioneer to click Create Room for a fresh link.',
+        );
+      }
+      if (r.phase !== 'bidding') {
+        throw new Error('Bidding is not open right now.');
+      }
+      const currentPlayerId = typeof r.currentPlayerId === 'string' ? r.currentPlayerId : null;
+      if (!currentPlayerId) {
+        throw new Error('No player is currently on the block.');
+      }
+      const players = r.players as Player[];
+      const teams = r.teams as Team[];
+      const bidHistory = Array.isArray(r.bidHistory) ? (r.bidHistory as BidEntry[]) : [];
+
+      const player = players.find((p) => p.id === currentPlayerId);
+      if (!player) {
+        throw new Error('Current player not found.');
+      }
+      const team = teams.find((t) => t.id === tid);
+      if (!team) {
+        throw new Error('Team not found in this room.');
+      }
+
+      const settings = sanitizeSettings(r.settings as AuctionSettings);
+      const leadingTeamId =
+        typeof r.leadingTeamId === 'string' && r.leadingTeamId.trim().length > 0
+          ? r.leadingTeamId
+          : null;
+      if (leadingTeamId === tid) {
+        throw new Error('Your team already holds the highest bid.');
+      }
+      const currentBid = Number(r.currentBid ?? 0);
+      const minAllowed =
+        leadingTeamId === null ? player.basePrice : currentBid + settings.bidIncrement;
+      if (safeAmount < minAllowed) {
+        throw new Error(`Bid must be at least ${minAllowed}. Another team may have just bid.`);
+      }
+      if (safeAmount > team.remainingBudget) {
+        throw new Error('Insufficient remaining purse for this bid.');
+      }
+      if (settings.maxSquadSize > 0) {
+        const wonCount = players.filter((p) => p.soldToTeamId === tid).length;
+        if (wonCount >= settings.maxSquadSize) {
+          throw new Error('Your squad is already full.');
+        }
+      }
+
+      const nowMs = Date.now();
+      const prevProgress = computeCountProgress(
+        'bidding',
+        Boolean(r.isPaused),
+        typeof r.countStartedAtMs === 'number' ? r.countStartedAtMs : null,
+        Number(r.countPausedProgress ?? 0),
+        settings.countStepSeconds,
+        nowMs,
+      );
+      const resetFromCount = computeDiscreteStep(prevProgress);
+
+      const nextBid: BidEntry = {
+        id: `bid-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        teamId: tid,
+        teamName: clampStr(team.name, 50, 'Team'),
+        teamCode: sanitizeCode(team.code, team.name),
+        teamColor: sanitizeColor(team.color),
+        amount: safeAmount,
+        timestamp: nowMs,
+        resetFromCount,
+      };
+
+      const prevResetKey =
+        typeof r.resetPulseKey === 'number' && Number.isFinite(r.resetPulseKey)
+          ? Math.floor(r.resetPulseKey)
+          : 0;
+
+      tx.update(roomRef, {
+        currentBid: safeAmount,
+        leadingTeamId: tid,
+        bidHistory: compactBidList([nextBid, ...bidHistory]),
+        countStartedAtMs: nowMs,
+        countPausedProgress: 0,
+        isPaused: false,
+        resetPulseKey: prevResetKey + 1,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied') {
+      throw new Error(
+        'Bid could not be accepted because the bid state just changed or the room needs a fresh link. Try tapping Place Bid again.',
+      );
     }
-
-    const nowMs = Date.now();
-    const prevProgress = computeCountProgress(
-      'bidding',
-      Boolean(r.isPaused),
-      typeof r.countStartedAtMs === 'number' ? r.countStartedAtMs : null,
-      Number(r.countPausedProgress ?? 0),
-      settings.countStepSeconds,
-      nowMs,
-    );
-    const resetFromCount = computeDiscreteStep(prevProgress);
-    const bidId = `bid-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    const bidRef = doc(db, 'liveRooms', cleanCode, 'bids', bidId);
-
-    tx.update(roomRef, {
-      currentBid: safeAmount,
-      leadingTeamId: tid,
-      countStartedAtMs: nowMs,
-      countPausedProgress: 0,
-      isPaused: false,
-      resetPulseKey: Number(r.resetPulseKey ?? 0) + 1,
-      updatedAt: serverTimestamp(),
-    });
-
-    tx.set(bidRef, {
-      hostUid: String(r.hostUid),
-      playerId: currentPlayerId,
-      teamId: tid,
-      teamName: clampStr(t.name, 50, 'Team'),
-      teamCode: sanitizeCode(t.code, String(t.name ?? 'TM')),
-      teamColor: sanitizeColor(t.color),
-      amount: safeAmount,
-      lotNumber: Number(r.lotCounter ?? 0),
-      resetFromCount,
-      createdAtMs: nowMs,
-      createdAt: serverTimestamp(),
-    });
-  });
+    throw err;
+  }
 }
 
 export async function placeOwnerBid(
@@ -972,109 +896,168 @@ export async function runHostRoomAction(
   ownerCode: string,
   action: string,
   payload: Record<string, unknown> = {},
+  spectatorCode?: string | null,
 ): Promise<void> {
   const cleanCode = normalizeRoomCode(ownerCode);
   const roomRef = doc(db, 'liveRooms', cleanCode);
+  const cleanSpecCode = spectatorCode ? normalizeRoomCode(spectatorCode) : null;
+
+  const mirrorPublic = async (nextSnap: RoomSnapshot) => {
+    if (!cleanSpecCode || !VALID_ROOM_CODE_REGEX.test(cleanSpecCode)) return;
+    await syncSpectatorFeed(hostUid, cleanSpecCode, nextSnap).catch(() => {
+      // Host listener also reconciles spectator feed if this fast-path fails
+    });
+  };
 
   switch (action) {
     case 'spin:start': {
-      await updateDoc(roomRef, {
-        phase: 'spinning',
-        spinTargetPlayerId:
-          typeof payload.targetPlayerId === 'string'
-            ? sanitizeId(payload.targetPlayerId, 'p')
-            : null,
-        spinNonce: increment(1),
-        countStartedAtMs: null,
-        countPausedProgress: 0,
-        isPaused: false,
-        updatedAt: serverTimestamp(),
+      const targetId =
+        typeof payload.targetPlayerId === 'string'
+          ? sanitizeId(payload.targetPlayerId, 'p')
+          : null;
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const patch = {
+          phase: 'spinning' as AuctionPhase,
+          spinTargetPlayerId: targetId,
+          spinNonce: Number(r.spinNonce ?? 0) + 1,
+          countStartedAtMs: null,
+          countPausedProgress: 0,
+          isPaused: false,
+          updatedAt: serverTimestamp(),
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'spin:complete': {
       const playerId = sanitizeId(payload.playerId, 'p');
-      const playerRef = doc(db, 'liveRooms', cleanCode, 'players', playerId);
-      await runTransaction(db, async (tx) => {
-        const [roomSnap, playerSnap] = await Promise.all([tx.get(roomRef), tx.get(playerRef)]);
-        if (!roomSnap.exists() || !playerSnap.exists()) return;
-        const r = roomSnap.data();
-        const p = playerSnap.data();
+      const fallbackPlayer = payload.player as Partial<Player> | undefined;
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        let players = Array.isArray(r.players) ? ([...(r.players as Player[])]) : [];
+        let player = players.find((p) => p.id === playerId);
+        // Never silently drop a drawn player if the host just added them
+        if (!player && fallbackPlayer?.name) {
+          player = {
+            id: playerId,
+            name: clampStr(fallbackPlayer.name, 60, 'Player'),
+            role: clampStr(fallbackPlayer.role, 40, 'Player'),
+            basePrice: clampNum(fallbackPlayer.basePrice, 0, 1_000_000_000, 0),
+            status: 'available',
+          };
+          players = compactPlayerList([...players, player]);
+        }
+        if (!player) return null;
+
         const settings = sanitizeSettings(r.settings as AuctionSettings);
         const autoStart = settings.autoStartAfterSpin;
-        tx.update(roomRef, {
-          phase: autoStart ? 'bidding' : 'spotlight',
-          currentPlayerId: playerId,
-          currentBid: Number(p.basePrice ?? 0),
+        const nextPhase: AuctionPhase = autoStart ? 'bidding' : 'spotlight';
+        const nowMs = Date.now();
+        const patch = {
+          players,
+          playerCount: players.length,
+          phase: nextPhase,
+          currentPlayerId: player.id,
+          currentBid: Number(player.basePrice ?? 0),
           leadingTeamId: null,
+          bidHistory: [] as BidEntry[],
           lotCounter: Number(r.lotCounter ?? 0) + 1,
-          countStartedAtMs: autoStart ? Date.now() : null,
+          countStartedAtMs: autoStart ? nowMs : null,
           countPausedProgress: 0,
           isPaused: false,
           resetPulseKey: Number(r.resetPulseKey ?? 0) + 1,
           updatedAt: serverTimestamp(),
-        });
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) await mirrorPublic(updated);
       return;
     }
 
     case 'bidding:start': {
-      await runTransaction(db, async (tx) => {
-        const roomSnap = await tx.get(roomRef);
-        if (!roomSnap.exists()) return;
-        const r = roomSnap.data();
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
         const pid = typeof r.currentPlayerId === 'string' ? r.currentPlayerId : null;
-        if (!pid) return;
-        const playerSnap = await tx.get(doc(db, 'liveRooms', cleanCode, 'players', pid));
-        if (!playerSnap.exists()) return;
-        tx.update(roomRef, {
-          phase: 'bidding',
-          currentBid: Number(playerSnap.data().basePrice ?? 0),
+        if (!pid) return null;
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const player = players.find((p) => p.id === pid);
+        if (!player) return null;
+
+        const nowMs = Date.now();
+        const patch = {
+          phase: 'bidding' as AuctionPhase,
+          currentBid: Number(player.basePrice ?? 0),
           leadingTeamId: null,
-          countStartedAtMs: Date.now(),
+          bidHistory: [] as BidEntry[],
+          countStartedAtMs: nowMs,
           countPausedProgress: 0,
           isPaused: false,
           resetPulseKey: Number(r.resetPulseKey ?? 0) + 1,
           updatedAt: serverTimestamp(),
-        });
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'bidding:pause': {
       const pauseRequested = Boolean(payload.paused);
-      await runTransaction(db, async (tx) => {
-        const roomSnap = await tx.get(roomRef);
-        if (!roomSnap.exists()) return;
-        const r = roomSnap.data();
-        if (r.phase !== 'bidding') return;
+      const clientProgress =
+        typeof payload.currentProgress === 'number'
+          ? Math.min(3, Math.max(0, payload.currentProgress))
+          : null;
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        if (r.phase !== 'bidding') return null;
         const settings = sanitizeSettings(r.settings as AuctionSettings);
         if (pauseRequested) {
-          const progress = computeCountProgress(
-            'bidding',
-            Boolean(r.isPaused),
-            typeof r.countStartedAtMs === 'number' ? r.countStartedAtMs : null,
-            Number(r.countPausedProgress ?? 0),
-            settings.countStepSeconds,
-          );
-          tx.update(roomRef, {
+          const progress =
+            clientProgress !== null
+              ? clientProgress
+              : computeCountProgress(
+                  'bidding',
+                  Boolean(r.isPaused),
+                  typeof r.countStartedAtMs === 'number' ? r.countStartedAtMs : null,
+                  Number(r.countPausedProgress ?? 0),
+                  settings.countStepSeconds,
+                );
+          const patch = {
             isPaused: true,
             countStartedAtMs: null,
             countPausedProgress: progress,
             updatedAt: serverTimestamp(),
-          });
+          };
+          tx.update(roomRef, patch);
+          return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
         } else {
-          const saved = Number(r.countPausedProgress ?? 0);
-          const resumedStartMs = Date.now() - saved * Math.max(500, settings.countStepSeconds * 1000);
-          tx.update(roomRef, {
+          const saved = Math.min(3, Math.max(0, Number(r.countPausedProgress ?? 0)));
+          const nowMs = Date.now();
+          const patch = {
             isPaused: false,
-            countStartedAtMs: resumedStartMs,
+            countStartedAtMs: nowMs,
             countPausedProgress: saved,
             updatedAt: serverTimestamp(),
-          });
+          };
+          tx.update(roomRef, patch);
+          return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
         }
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
@@ -1084,290 +1067,280 @@ export async function runHostRoomAction(
     }
 
     case 'bidding:undo': {
-      const roomSnap = await getDoc(roomRef);
-      if (!roomSnap.exists()) return;
-      const r = roomSnap.data();
-      if (r.phase !== 'bidding' || !r.currentPlayerId) return;
-      const currentPlayerId = String(r.currentPlayerId);
-      const lotCounter = Number(r.lotCounter ?? 0);
-      const bidsSnap = await getDocs(
-        query(collection(db, 'liveRooms', cleanCode, 'bids'), orderBy('createdAtMs', 'desc'), limit(25)),
-      );
-      const lotBids = bidsSnap.docs.filter(
-        (d) => d.data().playerId === currentPlayerId && Number(d.data().lotNumber ?? 0) === lotCounter,
-      );
-      if (lotBids.length === 0) return;
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        if (r.phase !== 'bidding' || !r.currentPlayerId) return null;
+        const bidHistory = Array.isArray(r.bidHistory) ? (r.bidHistory as BidEntry[]) : [];
+        if (bidHistory.length === 0) return null;
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const player = players.find((p) => p.id === r.currentPlayerId);
+        const basePrice = player ? player.basePrice : 0;
+        const [, ...rest] = bidHistory;
+        const prevBid = rest[0] ?? null;
 
-      const playerSnap = await getDoc(doc(db, 'liveRooms', cleanCode, 'players', currentPlayerId));
-      const basePrice = playerSnap.exists() ? Number(playerSnap.data().basePrice ?? 0) : 0;
-
-      const topBid = lotBids[0];
-      const prevBid = lotBids[1] ?? null;
-      await deleteDoc(topBid.ref);
-      await updateDoc(roomRef, {
-        leadingTeamId: prevBid ? String(prevBid.data().teamId) : null,
-        currentBid: prevBid ? Number(prevBid.data().amount ?? basePrice) : basePrice,
-        countStartedAtMs: Date.now(),
-        countPausedProgress: 0,
-        isPaused: false,
-        resetPulseKey: Number(r.resetPulseKey ?? 0) + 1,
-        updatedAt: serverTimestamp(),
+        const patch = {
+          bidHistory: compactBidList(rest),
+          leadingTeamId: prevBid ? prevBid.teamId : null,
+          currentBid: prevBid ? prevBid.amount : basePrice,
+          countStartedAtMs: Date.now(),
+          countPausedProgress: 0,
+          isPaused: false,
+          resetPulseKey: Number(r.resetPulseKey ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'bidding:sell':
     case 'bidding:unsold':
     case 'lot:finalize': {
-      await runTransaction(db, async (tx) => {
-        const roomSnap = await tx.get(roomRef);
-        if (!roomSnap.exists()) return;
-        const r = roomSnap.data();
-        if (r.phase !== 'bidding') return;
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        if (r.phase !== 'bidding') return null;
         const pid = typeof r.currentPlayerId === 'string' ? r.currentPlayerId : null;
-        if (!pid) return;
-        const playerRef = doc(db, 'liveRooms', cleanCode, 'players', pid);
-        const playerSnap = await tx.get(playerRef);
-        if (!playerSnap.exists()) return;
+        if (!pid) return null;
 
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const teams = Array.isArray(r.teams) ? (r.teams as Team[]) : [];
         const leadingTeamId = typeof r.leadingTeamId === 'string' ? r.leadingTeamId : null;
         const lotCounter = Number(r.lotCounter ?? 0);
 
         if (action !== 'bidding:unsold' && leadingTeamId) {
-          const teamRef = doc(db, 'liveRooms', cleanCode, 'teams', leadingTeamId);
-          const teamSnap = await tx.get(teamRef);
           const winningPrice = Number(r.currentBid ?? 0);
-          if (teamSnap.exists()) {
-            const remaining = Math.max(0, Number(teamSnap.data().remainingBudget ?? 0) - winningPrice);
-            tx.update(teamRef, {
-              remainingBudget: remaining,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          tx.update(playerRef, {
-            status: 'sold',
-            soldPrice: winningPrice,
-            soldToTeamId: leadingTeamId,
-            lotNumber: lotCounter,
-            updatedAt: serverTimestamp(),
-          });
-          tx.update(roomRef, {
-            phase: 'sold',
+          const nextPlayers = compactPlayerList(
+            players.map((p) =>
+              p.id === pid
+                ? {
+                    ...p,
+                    status: 'sold',
+                    soldPrice: winningPrice,
+                    soldToTeamId: leadingTeamId,
+                    lotNumber: lotCounter,
+                  }
+                : p,
+            ),
+          );
+          const nextTeams = compactTeamList(
+            teams.map((t) =>
+              t.id === leadingTeamId
+                ? { ...t, remainingBudget: Math.max(0, t.remainingBudget - winningPrice) }
+                : t,
+            ),
+            32,
+          );
+          const patch = {
+            players: nextPlayers,
+            teams: nextTeams,
+            playerCount: nextPlayers.length,
+            teamCount: nextTeams.length,
+            phase: 'sold' as AuctionPhase,
             countStartedAtMs: null,
             countPausedProgress: 0,
             isPaused: false,
             updatedAt: serverTimestamp(),
-          });
+          };
+          tx.update(roomRef, patch);
+          return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
         } else {
-          tx.update(playerRef, {
-            status: 'unsold',
-            soldPrice: null,
-            soldToTeamId: null,
-            lotNumber: lotCounter,
-            updatedAt: serverTimestamp(),
-          });
-          tx.update(roomRef, {
-            phase: 'unsold',
+          const nextPlayers = compactPlayerList(
+            players.map((p) =>
+              p.id === pid
+                ? {
+                    id: p.id,
+                    name: p.name,
+                    role: p.role,
+                    basePrice: p.basePrice,
+                    status: 'unsold',
+                    lotNumber: lotCounter,
+                  }
+                : p,
+            ),
+          );
+          const patch = {
+            players: nextPlayers,
+            playerCount: nextPlayers.length,
+            phase: 'unsold' as AuctionPhase,
             countStartedAtMs: null,
             countPausedProgress: 0,
             isPaused: false,
             updatedAt: serverTimestamp(),
-          });
+          };
+          tx.update(roomRef, patch);
+          return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
         }
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'wheel:return': {
-      const [roomSnap, playersSnap] = await Promise.all([
-        getDoc(roomRef),
-        getDocs(collection(db, 'liveRooms', cleanCode, 'players')),
-      ]);
-      if (!roomSnap.exists()) return;
-      const r = roomSnap.data();
-      const remaining = playersSnap.docs.filter((d) => d.data().status === 'available').length;
-      const wasSpotlight = r.phase === 'spotlight';
-      await updateDoc(roomRef, {
-        phase: remaining > 0 ? 'wheel' : 'complete',
-        currentPlayerId: null,
-        currentBid: 0,
-        leadingTeamId: null,
-        lotCounter: wasSpotlight ? Math.max(0, Number(r.lotCounter ?? 0) - 1) : Number(r.lotCounter ?? 0),
-        countStartedAtMs: null,
-        countPausedProgress: 0,
-        isPaused: false,
-        updatedAt: serverTimestamp(),
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const remaining = players.filter((p) => p.status === 'available').length;
+        const wasSpotlight = r.phase === 'spotlight';
+        const patch = {
+          phase: (remaining > 0 ? 'wheel' : 'complete') as AuctionPhase,
+          currentPlayerId: null,
+          currentBid: 0,
+          leadingTeamId: null,
+          bidHistory: [] as BidEntry[],
+          lotCounter: wasSpotlight ? Math.max(0, Number(r.lotCounter ?? 0) - 1) : Number(r.lotCounter ?? 0),
+          countStartedAtMs: null,
+          countPausedProgress: 0,
+          isPaused: false,
+          updatedAt: serverTimestamp(),
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'unsold:requeue': {
-      const playersSnap = await getDocs(collection(db, 'liveRooms', cleanCode, 'players'));
-      const batch = writeBatch(db);
-      for (const d of playersSnap.docs) {
-        if (d.data().status === 'unsold') {
-          batch.update(d.ref, {
-            status: 'available',
-            soldPrice: null,
-            soldToTeamId: null,
-            lotNumber: null,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      }
-      batch.update(roomRef, {
-        phase: 'wheel',
-        currentPlayerId: null,
-        currentBid: 0,
-        leadingTeamId: null,
-        countStartedAtMs: null,
-        countPausedProgress: 0,
-        isPaused: false,
-        updatedAt: serverTimestamp(),
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const nextPlayers = compactPlayerList(
+          players.map((p) =>
+            p.status === 'unsold'
+              ? { id: p.id, name: p.name, role: p.role, basePrice: p.basePrice, status: 'available' }
+              : p,
+          ),
+        );
+        const patch = {
+          players: nextPlayers,
+          playerCount: nextPlayers.length,
+          phase: 'wheel' as AuctionPhase,
+          currentPlayerId: null,
+          currentBid: 0,
+          leadingTeamId: null,
+          bidHistory: [] as BidEntry[],
+          countStartedAtMs: null,
+          countPausedProgress: 0,
+          isPaused: false,
+          updatedAt: serverTimestamp(),
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
-      await batch.commit();
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'owner:release': {
       const tid = sanitizeId(payload.teamId, 't');
-      await updateDoc(doc(db, 'liveRooms', cleanCode, 'teams', tid), {
-        claimed: false,
-        ownerDisplayName: null,
-        lastSeenAtMs: null,
-        updatedAt: serverTimestamp(),
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const presence = Array.isArray(r.presence) ? (r.presence as TeamPresence[]) : [];
+        const nextPresence = compactPresenceList(
+          presence.map((p) =>
+            p.teamId === tid ? { teamId: tid, claimed: false, connected: false } : p,
+          ),
+          true,
+        );
+        const patch = {
+          presence: nextPresence,
+          updatedAt: serverTimestamp(),
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'auction:reset': {
-      const [playersSnap, teamsSnap, bidsSnap] = await Promise.all([
-        getDocs(collection(db, 'liveRooms', cleanCode, 'players')),
-        getDocs(collection(db, 'liveRooms', cleanCode, 'teams')),
-        getDocs(query(collection(db, 'liveRooms', cleanCode, 'bids'), limit(200))),
-      ]);
-      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-      for (const d of playersSnap.docs) {
-        ops.push((b) =>
-          b.update(d.ref, {
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const players = Array.isArray(r.players) ? (r.players as Player[]) : [];
+        const teams = Array.isArray(r.teams) ? (r.teams as Team[]) : [];
+        const nextPlayers = compactPlayerList(
+          players.map((p) => ({
+            id: p.id,
+            name: p.name,
+            role: p.role,
+            basePrice: p.basePrice,
             status: 'available',
-            soldPrice: null,
-            soldToTeamId: null,
-            lotNumber: null,
-            updatedAt: serverTimestamp(),
-          }),
+          })),
         );
-      }
-      for (const d of teamsSnap.docs) {
-        ops.push((b) =>
-          b.update(d.ref, {
-            remainingBudget: Number(d.data().startingBudget ?? 1000),
-            updatedAt: serverTimestamp(),
-          }),
+        const nextTeams = compactTeamList(
+          teams.map((t) => ({ ...t, remainingBudget: t.startingBudget })),
+          32,
         );
-      }
-      for (const d of bidsSnap.docs) {
-        ops.push((b) => b.delete(d.ref));
-      }
-      ops.push((b) =>
-        b.update(roomRef, {
-          phase: 'wheel',
+        const patch = {
+          players: nextPlayers,
+          teams: nextTeams,
+          playerCount: nextPlayers.length,
+          teamCount: nextTeams.length,
+          phase: 'wheel' as AuctionPhase,
           currentPlayerId: null,
           currentBid: 0,
           leadingTeamId: null,
+          bidHistory: [] as BidEntry[],
           lotCounter: 0,
           countStartedAtMs: null,
           countPausedProgress: 0,
           isPaused: false,
           resetPulseKey: 0,
           updatedAt: serverTimestamp(),
-        }),
-      );
-      for (let i = 0; i < ops.length; i += 300) {
-        const batch = writeBatch(db);
-        for (const op of ops.slice(i, i + 300)) op(batch);
-        await batch.commit();
-      }
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
+      });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
     case 'state:sync': {
       const settings = sanitizeSettings(payload.settings as AuctionSettings);
-      const players = Array.isArray(payload.players) ? (payload.players as Player[]).slice(0, 250) : [];
-      const teams = Array.isArray(payload.teams)
-        ? (payload.teams as Team[]).slice(0, Math.min(32, settings.maxTeams))
-        : [];
-
-      const [existingPlayersSnap, existingTeamsSnap] = await Promise.all([
-        getDocs(collection(db, 'liveRooms', cleanCode, 'players')),
-        getDocs(collection(db, 'liveRooms', cleanCode, 'teams')),
-      ]);
-
-      const existingPlayerIds = new Set(existingPlayersSnap.docs.map((d) => d.id));
-      const existingTeamMap = new Map(existingTeamsSnap.docs.map((d) => [d.id, d.data()]));
-      const keepPlayerIds = new Set<string>();
-      const keepTeamIds = new Set<string>();
-
-      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-      for (const p of players) {
-        const pid = sanitizeId(p.id, 'p');
-        keepPlayerIds.add(pid);
-        const pRef = doc(db, 'liveRooms', cleanCode, 'players', pid);
-        const docData = buildPlayerDoc(hostUid, p);
-        if (existingPlayerIds.has(pid)) {
-          ops.push((b) => b.update(pRef, docData));
-        } else {
-          ops.push((b) => b.set(pRef, docData));
-        }
-      }
-      for (const oldPid of existingPlayerIds) {
-        if (!keepPlayerIds.has(oldPid)) {
-          ops.push((b) => b.delete(doc(db, 'liveRooms', cleanCode, 'players', oldPid)));
-        }
-      }
-
-      for (const t of teams) {
-        const tid = sanitizeId(t.id, 't');
-        keepTeamIds.add(tid);
-        const tRef = doc(db, 'liveRooms', cleanCode, 'teams', tid);
-        const prev = existingTeamMap.get(tid);
-        if (prev) {
-          // Preserve claimed owner state while host updates team name/budget
-          ops.push((b) =>
-            b.update(
-              tRef,
-              buildTeamDoc(
-                hostUid,
-                t,
-                Boolean(prev.claimed),
-                typeof prev.ownerDisplayName === 'string' ? prev.ownerDisplayName : null,
-              ),
-            ),
-          );
-        } else {
-          ops.push((b) => b.set(tRef, buildTeamDoc(hostUid, t, false, null)));
-        }
-      }
-      for (const oldTid of existingTeamMap.keys()) {
-        if (!keepTeamIds.has(oldTid)) {
-          ops.push((b) => b.delete(doc(db, 'liveRooms', cleanCode, 'teams', oldTid)));
-        }
-      }
-
-      ops.push((b) =>
-        b.update(roomRef, {
+      const players = compactPlayerList(
+        Array.isArray(payload.players) ? (payload.players as Player[]) : [],
+      );
+      const teams = compactTeamList(
+        Array.isArray(payload.teams) ? (payload.teams as Team[]) : [],
+        settings.maxTeams,
+      );
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return null;
+        const r = snap.data();
+        const existingPresence = Array.isArray(r.presence) ? (r.presence as TeamPresence[]) : [];
+        const presenceMap = new Map(existingPresence.map((p) => [p.teamId, p]));
+        const nextPresence = compactPresenceList(
+          teams.map((t) => presenceMap.get(t.id) ?? { teamId: t.id, claimed: false, connected: false }),
+          true,
+        );
+        const patch = {
           settings,
+          players,
+          teams,
+          presence: nextPresence,
           playerCount: players.length,
           teamCount: teams.length,
           updatedAt: serverTimestamp(),
-        }),
-      );
-
-      for (let i = 0; i < ops.length; i += 300) {
-        const batch = writeBatch(db);
-        for (const op of ops.slice(i, i + 300)) op(batch);
-        await batch.commit();
-      }
+        };
+        tx.update(roomRef, patch);
+        return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
+      });
+      if (updated) void mirrorPublic(updated);
       return;
     }
 
