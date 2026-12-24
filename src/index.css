@@ -1,0 +1,188 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #D9D7D4;
+    color: #0f172a;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #D9D7D4;
+    color: #0f172a;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth keyframes for bid-reset flash and gavel sold stamp */
+@keyframes bidResetFlash {
+  0% {
+    background-color: rgba(4, 120, 87, 0.18);
+    transform: scale(1.015);
+  }
+  100% {
+    background-color: rgba(4, 120, 87, 0);
+    transform: scale(1);
+  }
+}
+
+@keyframes gavelStamp {
+  0% {
+    opacity: 0;
+    transform: scale(1.35) rotate(-8deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(0.96) rotate(-3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(-3deg);
+  }
+}
+
+/* Kinetic sports landing animations (compositor-only: transform & opacity) */
+@keyframes marqueeTrack {
+  0% {
+    transform: translate3d(0%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translate3d(0, 0px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(3deg);
+  }
+}
+
+@keyframes shuttleArc {
+  0%, 100% {
+    transform: translate3d(-16px, 8px, 0) rotate(-22deg);
+  }
+  50% {
+    transform: translate3d(18px, -14px, 0) rotate(18deg);
+  }
+}
+
+@keyframes ballSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes raidPulse {
+  0%, 100% {
+    transform: translate3d(-14px, 0, 0);
+  }
+  50% {
+    transform: translate3d(14px, 0, 0);
+  }
+}
+
+@keyframes hockeySweep {
+  0%, 100% {
+    transform: translate3d(-18px, 2px, 0) rotate(-8deg);
+  }
+  50% {
+    transform: translate3d(18px, -2px, 0) rotate(8deg);
+  }
+}
+
+@keyframes orbitDot {
+  0% {
+    transform: rotate(0deg) translateX(132px) rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg) translateX(132px) rotate(-360deg);
+  }
+}
+
+@keyframes orbitDotReverse {
+  0% {
+    transform: rotate(360deg) translateX(92px) rotate(-360deg);
+  }
+  100% {
+    transform: rotate(0deg) translateX(92px) rotate(0deg);
+  }
+}
+
+.animate-bid-reset {
+  animation: bidResetFlash 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-gavel-stamp {
+  animation: gavelStamp 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-marquee {
+  animation: marqueeTrack 28s linear infinite;
+}
+
+.animate-float-slow {
+  animation: floatSlow 5.2s ease-in-out infinite;
+}
+
+.animate-float-delayed {
+  animation: floatSlow 6s ease-in-out -2.4s infinite;
+}
+
+.animate-shuttle {
+  animation: shuttleArc 3.6s ease-in-out infinite;
+}
+
+.animate-ball-spin {
+  animation: ballSpin 9s linear infinite;
+}
+
+.animate-raid {
+  animation: raidPulse 3.2s ease-in-out infinite;
+}
+
+.animate-hockey {
+  animation: hockeySweep 3.8s ease-in-out infinite;
+}
+
+.animate-orbit {
+  animation: orbitDot 16s linear infinite;
+}
+
+.animate-orbit-reverse {
+  animation: orbitDotReverse 12s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-bid-reset,
+  .animate-gavel-stamp,
+  .animate-marquee,
+  .animate-float-slow,
+  .animate-float-delayed,
+  .animate-shuttle,
+  .animate-ball-spin,
+  .animate-raid,
+  .animate-hockey,
+  .animate-orbit,
+  .animate-orbit-reverse {
+    animation: none;
+  }
+}

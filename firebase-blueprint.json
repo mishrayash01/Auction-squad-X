@@ -1,0 +1,584 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public display profile for a signed-in auctioneer account (PII like email is isolated in UserPrivateInfo).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "User display name shown in the header."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional avatar URL from Google profile."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Strictly owner-only private PII record separated from public user profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Auction": {
+      "title": "Auction",
+      "description": "Top-level auction metadata and summary counters. Players, teams, and bid history live in scalable subcollections.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sport": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["wheel", "spinning", "spotlight", "bidding", "sold", "unsold", "complete"]
+        },
+        "defaultBasePrice": {
+          "type": "number"
+        },
+        "bidIncrement": {
+          "type": "number"
+        },
+        "countStepSeconds": {
+          "type": "number"
+        },
+        "maxSquadSize": {
+          "type": "number"
+        },
+        "maxTeams": {
+          "type": "number"
+        },
+        "defaultTeamBudget": {
+          "type": "number"
+        },
+        "allowOwnerSelfRegister": {
+          "type": "boolean"
+        },
+        "autoStartAfterSpin": {
+          "type": "boolean"
+        },
+        "soundEnabled": {
+          "type": "boolean"
+        },
+        "currency": {
+          "type": "object"
+        },
+        "playerCount": {
+          "type": "number"
+        },
+        "teamCount": {
+          "type": "number"
+        },
+        "soldCount": {
+          "type": "number"
+        },
+        "unsoldCount": {
+          "type": "number"
+        },
+        "totalSpend": {
+          "type": "number"
+        },
+        "lotCounter": {
+          "type": "number"
+        },
+        "currentPlayerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "currentBid": {
+          "type": "number"
+        },
+        "leadingTeamId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "roomCode": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "sport",
+        "phase",
+        "defaultBasePrice",
+        "bidIncrement",
+        "countStepSeconds",
+        "maxSquadSize",
+        "maxTeams",
+        "defaultTeamBudget",
+        "allowOwnerSelfRegister",
+        "autoStartAfterSpin",
+        "soundEnabled",
+        "currency",
+        "playerCount",
+        "teamCount",
+        "soldCount",
+        "unsoldCount",
+        "totalSpend",
+        "lotCounter",
+        "currentBid",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuctionPlayer": {
+      "title": "AuctionPlayer",
+      "description": "Single player document inside an auction subcollection for unbounded roster scaling.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "auctionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "basePrice": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["available", "sold", "unsold"]
+        },
+        "soldPrice": {
+          "type": "number"
+        },
+        "soldToTeamId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lotNumber": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "auctionId", "name", "role", "basePrice", "status", "createdAt", "updatedAt"]
+    },
+    "AuctionTeam": {
+      "title": "AuctionTeam",
+      "description": "Single participating team document inside an auction subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "auctionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$",
+          "maxLength": 7
+        },
+        "startingBudget": {
+          "type": "number"
+        },
+        "remainingBudget": {
+          "type": "number"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "auctionId", "name", "code", "color", "startingBudget", "remainingBudget", "createdAt", "updatedAt"]
+    },
+    "AuctionBid": {
+      "title": "AuctionBid",
+      "description": "Append-only ledger record of committed winning/notable bids for auditability and history scaling.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "auctionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "teamCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4
+        },
+        "teamColor": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$",
+          "maxLength": 7
+        },
+        "amount": {
+          "type": "number"
+        },
+        "lotNumber": {
+          "type": "number"
+        },
+        "resetFromCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "auctionId", "playerId", "teamId", "teamName", "teamCode", "teamColor", "amount", "lotNumber", "resetFromCount", "createdAt"]
+    },
+    "UserJoinedTeam": {
+      "title": "UserJoinedTeam",
+      "description": "Owner-only record of a team registered by a verified owner account inside a live auction room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "auctionTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "teamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "teamCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "teamColor": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$",
+          "maxLength": 7
+        },
+        "startingBudget": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "roomCode", "auctionTitle", "teamId", "teamName", "teamCode", "teamColor", "startingBudget", "createdAt", "updatedAt"]
+    },
+    "LiveRoom": {
+      "title": "LiveRoom",
+      "description": "Real-time multi-device auction room keyed by the private Owner Room Code. Stores compact stage state and deterministic countdown anchors (no per-tick writes).",
+      "type": "object",
+      "properties": {
+        "ownerCode": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "spectatorCode": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "settings": { "type": "object" },
+        "phase": { "type": "string", "enum": ["wheel", "spinning", "spotlight", "bidding", "sold", "unsold", "complete"] },
+        "currentPlayerId": { "type": "string", "maxLength": 128 },
+        "currentBid": { "type": "number" },
+        "leadingTeamId": { "type": "string", "maxLength": 128 },
+        "lotCounter": { "type": "number" },
+        "countStartedAtMs": { "type": "number" },
+        "countPausedProgress": { "type": "number" },
+        "isPaused": { "type": "boolean" },
+        "resetPulseKey": { "type": "number" },
+        "spinTargetPlayerId": { "type": "string", "maxLength": 128 },
+        "spinNonce": { "type": "number" },
+        "playerCount": { "type": "number" },
+        "teamCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerCode", "spectatorCode", "hostUid", "settings", "phase",
+        "currentBid", "lotCounter", "countPausedProgress", "isPaused",
+        "resetPulseKey", "spinNonce", "playerCount", "teamCount",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "LiveRoomPlayer": {
+      "title": "LiveRoomPlayer",
+      "description": "Single player in a live room subcollection.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "basePrice": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "sold", "unsold"] },
+        "soldPrice": { "type": "number" },
+        "soldToTeamId": { "type": "string", "maxLength": 128 },
+        "lotNumber": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUid", "name", "role", "basePrice", "status", "updatedAt"]
+    },
+    "LiveRoomTeam": {
+      "title": "LiveRoomTeam",
+      "description": "Single participating team in a live room subcollection.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 4, "pattern": "^[A-Z0-9]+$" },
+        "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
+        "startingBudget": { "type": "number" },
+        "remainingBudget": { "type": "number" },
+        "claimed": { "type": "boolean" },
+        "ownerDisplayName": { "type": "string", "maxLength": 60 },
+        "lastSeenAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUid", "name", "code", "color", "startingBudget", "remainingBudget", "claimed", "updatedAt"]
+    },
+    "LiveRoomBid": {
+      "title": "LiveRoomBid",
+      "description": "Append-only live bid entry inside a live room.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "teamCode": { "type": "string", "minLength": 1, "maxLength": 4 },
+        "teamColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
+        "amount": { "type": "number" },
+        "lotNumber": { "type": "number" },
+        "resetFromCount": { "type": "number" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUid", "playerId", "teamId", "teamName", "teamCode", "teamColor", "amount", "lotNumber", "resetFromCount", "createdAtMs", "createdAt"]
+    },
+    "SpectatorFeed": {
+      "title": "SpectatorFeed",
+      "description": "Public read-only mirror keyed by separate Spectator Code. Intentionally omits ownerCode, owner email, and all private credentials.",
+      "type": "object",
+      "properties": {
+        "spectatorCode": { "type": "string", "minLength": 4, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "settings": { "type": "object" },
+        "phase": { "type": "string", "enum": ["wheel", "spinning", "spotlight", "bidding", "sold", "unsold", "complete"] },
+        "currentPlayerId": { "type": "string", "maxLength": 128 },
+        "currentBid": { "type": "number" },
+        "leadingTeamId": { "type": "string", "maxLength": 128 },
+        "lotCounter": { "type": "number" },
+        "countStartedAtMs": { "type": "number" },
+        "countPausedProgress": { "type": "number" },
+        "isPaused": { "type": "boolean" },
+        "resetPulseKey": { "type": "number" },
+        "players": { "type": "array", "maxItems": 250 },
+        "teams": { "type": "array", "maxItems": 32 },
+        "bidHistory": { "type": "array", "maxItems": 20 },
+        "presence": { "type": "array", "maxItems": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "spectatorCode", "hostUid", "settings", "phase", "currentBid",
+        "lotCounter", "countPausedProgress", "isPaused", "resetPulseKey",
+        "players", "teams", "bidHistory", "presence", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public profile metadata keyed by Firebase Auth UID (no PII stored here)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Strictly owner-only private PII document (email)."
+    },
+    "/users/{userId}/joinedTeams/{roomCode}": {
+      "schema": { "$ref": "#/entities/UserJoinedTeam" },
+      "description": "Owner-only registry of live auction rooms where this user registered a team."
+    },
+    "/auctions/{auctionId}": {
+      "schema": { "$ref": "#/entities/Auction" },
+      "description": "Top-level auction metadata and aggregate counters owned by one authenticated auctioneer."
+    },
+    "/auctions/{auctionId}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/AuctionPlayer" },
+      "description": "Scalable player roster subcollection for an auction."
+    },
+    "/auctions/{auctionId}/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/AuctionTeam" },
+      "description": "Scalable participating teams subcollection for an auction."
+    },
+    "/auctions/{auctionId}/bids/{bidId}": {
+      "schema": { "$ref": "#/entities/AuctionBid" },
+      "description": "Append-only bid audit ledger subcollection for an auction."
+    },
+    "/liveRooms/{ownerCode}": {
+      "schema": { "$ref": "#/entities/LiveRoom" },
+      "description": "Real-time multi-device auction room state keyed by private Owner Room Code (list disabled)."
+    },
+    "/liveRooms/{ownerCode}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/LiveRoomPlayer" },
+      "description": "Live player pool subcollection for an active room."
+    },
+    "/liveRooms/{ownerCode}/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/LiveRoomTeam" },
+      "description": "Live participating teams subcollection for an active room."
+    },
+    "/liveRooms/{ownerCode}/bids/{bidId}": {
+      "schema": { "$ref": "#/entities/LiveRoomBid" },
+      "description": "Append-only live bid stream subcollection for an active room."
+    },
+    "/spectatorFeeds/{spectatorCode}": {
+      "schema": { "$ref": "#/entities/SpectatorFeed" },
+      "description": "Public read-only mirror keyed by separate Spectator Code (list disabled, no ownerCode)."
+    }
+  }
+}

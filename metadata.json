@@ -1,0 +1,11 @@
+{
+  "name": "Squad X — Sports Auction",
+  "description": "Real-time multi-sport live player auction platform with spin-the-wheel player draws, synchronized 1-2-3 countdown bidding, separate owner and spectator room codes, and automated team purse tracking. Developed by Yash Mishra.",
+  "author": "Yash Mishra",
+  "developer": "Yash Mishra",
+  "productEngineer": "Yash Mishra",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
