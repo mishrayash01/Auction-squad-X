@@ -82,8 +82,9 @@ export function HeroLandingPage({
         <button
           type="button"
           onClick={onCreateAsAuctioneer}
-          className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5"
         >
+          <Gavel className="w-3.5 h-3.5 shrink-0" />
           {isAuthenticated ? 'Open Console' : 'Auctioneer Login'}
         </button>
       </header>
@@ -106,8 +107,8 @@ export function HeroLandingPage({
                 </p>
               </div>
 
-              {/* 3 Distinct Entry Buttons */}
-              <div className="flex flex-col gap-3 pt-2 max-w-md">
+              {/* 3 Entry Buttons — 1 Primary + 2 Unified Secondary */}
+              <div className="flex flex-col gap-6 pt-2 max-w-md">
                 <button
                   type="button"
                   onClick={onCreateAsAuctioneer}
@@ -124,7 +125,7 @@ export function HeroLandingPage({
                   <button
                     type="button"
                     onClick={() => handleOpenJoin('owner')}
-                    className="h-11 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                    className="h-11 px-4 rounded-lg border border-slate-900 bg-white hover:bg-slate-100 text-slate-900 text-sm font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
                   >
                     <Shield className="w-4 h-4 shrink-0" />
                     Join as Owner
@@ -132,7 +133,7 @@ export function HeroLandingPage({
                   <button
                     type="button"
                     onClick={() => handleOpenJoin('spectator')}
-                    className="h-11 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-sm font-semibold transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                    className="h-11 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 text-sm font-medium transition-colors cursor-pointer inline-flex items-center justify-center gap-2 whitespace-nowrap"
                   >
                     <Eye className="w-4 h-4 shrink-0" />
                     Join as Spectator
@@ -201,7 +202,7 @@ export function HeroLandingPage({
                       <span className="font-display font-bold text-4xl sm:text-5xl leading-none text-white tracking-tight">
                         1·2·3
                       </span>
-                      <span className="text-[11px] text-emerald-300 font-medium mt-1">
+                      <span className="text-xs text-emerald-300 font-medium mt-1">
                         Sold or Unsold
                       </span>
                     </div>
@@ -247,9 +248,9 @@ export function HeroLandingPage({
                 </div>
 
                 {/* Bottom Legend inside Arena */}
-                <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 border-t border-slate-800 pt-3">
+                <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 border-t border-slate-800 pt-3">
                   <span>One room code for owners and fans</span>
-                  <span className="font-mono text-slate-300">Football · Hockey · Badminton · Kabaddi</span>
+                  <span className="font-mono text-slate-200">Football · Hockey · Badminton · Kabaddi</span>
                 </div>
               </div>
             </div>
@@ -276,8 +277,8 @@ export function HeroLandingPage({
         </section>
 
         {/* Simple 3-Step Flow */}
-        <section id="how-it-works" className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-16">
-          <div className="max-w-xl mb-10">
+        <section id="how-it-works" className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-16">
+          <div className="max-w-xl mb-8">
             <h2 className="font-display font-bold text-4xl text-slate-900 tracking-tight">
               How a Squad X Auction Runs
             </h2>
