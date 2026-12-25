@@ -95,6 +95,7 @@ export function TeamOwnerView({ roomCode, onSwitchToSpectator, onExitToHost }: T
       }
       lastResetRef.current = next.resetPulseKey;
       lastStepRef.current = 0;
+      setBidError('');
     }
 
     if (next.phase === 'sold' && lastPhaseRef.current !== 'sold') {

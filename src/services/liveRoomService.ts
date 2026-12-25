@@ -8,7 +8,7 @@ import {
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 import type {
   AuctionPhase,
   AuctionSettings,
@@ -230,6 +230,24 @@ function generateRoomCode(length = 6): string {
   return code;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function compactPlayerList(players: Player[]): Player[] {
   return players.slice(0, 250).map((p) => {
     const out: Player = {
@@ -389,14 +407,18 @@ function mapRoomDocToSnapshot(
   };
 }
 
-async function pickUniqueCode(collectionName: 'liveRooms' | 'spectatorFeeds', exclude?: string): Promise<string> {
-  for (let i = 0; i < 6; i++) {
-    const candidate = generateRoomCode(6);
-    if (candidate === exclude) continue;
-    const snap = await getDoc(doc(db, collectionName, candidate));
-    if (!snap.exists()) return candidate;
+function formatRoomCreateError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'permission-denied') {
+    if (!auth.currentUser) {
+      return 'Your sign-in session expired. Please sign out, sign back in, and try Create Live Room again.';
+    }
+    return 'Missing or insufficient permissions. Refresh this page to load the latest version, ensure you are signed in, and try Create Live Room again.';
   }
-  return generateRoomCode(8);
+  if (code === 'unavailable' || code === 'deadline-exceeded') {
+    return 'Could not reach the live database right now. Check your internet connection and try again.';
+  }
+  return err instanceof Error ? err.message : 'Unable to create live room.';
 }
 
 export async function createLiveRoom(
@@ -406,9 +428,11 @@ export async function createLiveRoom(
   if (state.players.length < 2) {
     throw new Error('Add at least 2 players before creating a live room.');
   }
+  const activeUid = auth.currentUser?.uid || hostUid;
+  if (!activeUid || !SAFE_ID_REGEX.test(activeUid)) {
+    throw new Error('Please sign in as an auctioneer before creating a live room.');
+  }
 
-  const ownerCode = await pickUniqueCode('liveRooms');
-  const spectatorCode = await pickUniqueCode('spectatorFeeds', ownerCode);
   const settings = sanitizeSettings(state.settings);
   const safePhase: AuctionPhase = state.phase === 'spinning' ? 'wheel' : state.phase;
   const players = compactPlayerList(state.players);
@@ -419,64 +443,88 @@ export async function createLiveRoom(
     connected: false,
   }));
 
-  const initialSnapshot: RoomSnapshot = {
-    roomCode: ownerCode,
-    spectatorCode,
-    settings,
-    players,
-    teams,
-    phase: safePhase,
-    currentPlayerId: state.currentPlayerId ? sanitizeId(state.currentPlayerId, 'p') : null,
-    currentBid: clampNum(state.currentBid, 0, 10_000_000_000, 0),
-    leadingTeamId: state.leadingTeamId ? sanitizeId(state.leadingTeamId, 't') : null,
-    bidHistory: [],
-    lotCounter: Math.floor(clampNum(state.lotCounter, 0, 10_000, 0)),
-    countProgress: 0,
-    countStartedAtMs: null,
-    countPausedProgress: 0,
-    isPaused: false,
-    resetPulseKey: 0,
-    serverTime: Date.now(),
-    presence,
-    spectatorCount: 0,
-    spinTargetPlayerId: null,
-    spinNonce: 0,
-  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const codeLen = attempt === 0 ? 6 : 7;
+    const ownerCode = generateRoomCode(codeLen);
+    let spectatorCode = generateRoomCode(codeLen);
+    while (spectatorCode === ownerCode) {
+      spectatorCode = generateRoomCode(codeLen);
+    }
 
-  // Write both single-doc hot room and public spectator feed in parallel (2 writes total!)
-  await Promise.all([
-    setDoc(doc(db, 'liveRooms', ownerCode), {
-      ownerCode,
+    const initialSnapshot: RoomSnapshot = {
+      roomCode: ownerCode,
       spectatorCode,
-      hostUid,
       settings,
+      players,
+      teams,
       phase: safePhase,
-      currentPlayerId: initialSnapshot.currentPlayerId,
-      currentBid: initialSnapshot.currentBid,
-      leadingTeamId: initialSnapshot.leadingTeamId,
-      lotCounter: initialSnapshot.lotCounter,
+      currentPlayerId: state.currentPlayerId ? sanitizeId(state.currentPlayerId, 'p') : null,
+      currentBid: clampNum(state.currentBid, 0, 10_000_000_000, 0),
+      leadingTeamId: state.leadingTeamId ? sanitizeId(state.leadingTeamId, 't') : null,
+      bidHistory: [],
+      lotCounter: Math.floor(clampNum(state.lotCounter, 0, 10_000, 0)),
+      countProgress: 0,
       countStartedAtMs: null,
       countPausedProgress: 0,
       isPaused: false,
       resetPulseKey: 0,
+      serverTime: Date.now(),
+      presence,
+      spectatorCount: 0,
       spinTargetPlayerId: null,
       spinNonce: 0,
-      playerCount: players.length,
-      teamCount: teams.length,
-      players,
-      teams,
-      bidHistory: [],
-      presence,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }),
-    setDoc(
-      doc(db, 'spectatorFeeds', spectatorCode),
-      buildPublicSpectatorPayload(hostUid, spectatorCode, initialSnapshot),
-    ),
-  ]);
+    };
 
-  return { ownerCode, spectatorCode, snapshot: initialSnapshot };
+    try {
+      // Write both single-doc hot room and public spectator feed immediately in parallel (zero pre-read stalls)
+      await withTimeout(
+        Promise.all([
+          setDoc(doc(db, 'liveRooms', ownerCode), {
+            ownerCode,
+            spectatorCode,
+            hostUid: activeUid,
+            settings,
+            phase: safePhase,
+            currentPlayerId: initialSnapshot.currentPlayerId,
+            currentBid: initialSnapshot.currentBid,
+            leadingTeamId: initialSnapshot.leadingTeamId,
+            lotCounter: initialSnapshot.lotCounter,
+            countStartedAtMs: null,
+            countPausedProgress: 0,
+            isPaused: false,
+            resetPulseKey: 0,
+            spinTargetPlayerId: null,
+            spinNonce: 0,
+            playerCount: players.length,
+            teamCount: teams.length,
+            players,
+            teams,
+            bidHistory: [],
+            presence,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          setDoc(
+            doc(db, 'spectatorFeeds', spectatorCode),
+            buildPublicSpectatorPayload(activeUid, spectatorCode, initialSnapshot),
+          ),
+        ]),
+        12_000,
+        'Room creation timed out. Check your connection and try again.',
+      );
+
+      return { ownerCode, spectatorCode, snapshot: initialSnapshot };
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      // Retry once with fresh 7-char codes if a random collision occurred
+      if (attempt === 0 && (code === 'already-exists' || code === 'permission-denied')) {
+        continue;
+      }
+      throw new Error(formatRoomCreateError(err));
+    }
+  }
+
+  throw new Error('Unable to create a unique room code. Please try again.');
 }
 
 export async function syncSpectatorFeed(
@@ -582,9 +630,17 @@ export async function fetchOwnerRoomInfo(code: string): Promise<OwnerRoomLookupR
     return { kind: 'not_found', message: 'Enter a valid 6-character Owner Room Code.' };
   }
 
-  const roomSnap = await getDoc(doc(db, 'liveRooms', cleanCode));
+  const roomSnap = await withTimeout(
+    getDoc(doc(db, 'liveRooms', cleanCode)),
+    10_000,
+    'Room lookup timed out. Check your connection and try again.',
+  );
   if (!roomSnap.exists()) {
-    const specSnap = await getDoc(doc(db, 'spectatorFeeds', cleanCode));
+    const specSnap = await withTimeout(
+      getDoc(doc(db, 'spectatorFeeds', cleanCode)),
+      10_000,
+      'Room lookup timed out. Check your connection and try again.',
+    );
     if (specSnap.exists()) {
       return {
         kind: 'spectator_only',
@@ -653,7 +709,8 @@ export async function joinOwnerRoom(
   const ownerDisplayName = clampStr(params.ownerName, 60, 'Team Owner');
 
   // Single atomic read + write transaction on liveRooms/{ownerCode}
-  const assignedTeamId = await runTransaction(db, async (tx) => {
+  const assignedTeamId = await withTimeout(
+    runTransaction(db, async (tx) => {
     const roomSnap = await tx.get(roomRef);
     if (!roomSnap.exists()) {
       throw new Error('Auction room not found.');
@@ -735,7 +792,10 @@ export async function joinOwnerRoom(
       updatedAt: serverTimestamp(),
     });
     return newTeamId;
-  });
+    }),
+    10_000,
+    'Joining room timed out. Check your connection and try again.',
+  );
 
   return { teamId: assignedTeamId };
 }
@@ -779,7 +839,8 @@ async function placeBidTransaction(
 
   // SINGLE atomic read + SINGLE atomic write (~50-150ms worldwide!)
   try {
-    await runTransaction(db, async (tx) => {
+    await withTimeout(
+      runTransaction(db, async (tx) => {
       const roomSnap = await tx.get(roomRef);
       if (!roomSnap.exists()) {
         throw new Error('Live room not found.');
@@ -871,7 +932,10 @@ async function placeBidTransaction(
         resetPulseKey: prevResetKey + 1,
         updatedAt: serverTimestamp(),
       });
-    });
+      }),
+      10_000,
+      'Bid request timed out. Check your connection and tap Place Bid again.',
+    );
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     if (code === 'permission-denied') {
@@ -979,7 +1043,7 @@ export async function runHostRoomAction(
         tx.update(roomRef, patch);
         return mapRoomDocToSnapshot(cleanCode, { ...r, ...patch }, true);
       });
-      if (updated) await mirrorPublic(updated);
+      if (updated) void mirrorPublic(updated);
       return;
     }
 

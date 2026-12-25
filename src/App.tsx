@@ -626,6 +626,7 @@ export default function App() {
           if (sig !== lastSpectatorSigRef.current) {
             lastSpectatorSigRef.current = sig;
             void syncSpectatorFeed(hostUid, activeSpecCode, snap).catch((err) => {
+              lastSpectatorSigRef.current = '';
               if (isQuotaExceededError(err)) {
                 setRoomNotice(
                   'Daily free-tier Firestore quota exceeded. Spectator feed updates will resume after midnight Pacific.',
@@ -673,6 +674,10 @@ export default function App() {
       lastServerResetRef.current = snapshot.resetPulseKey;
       lastServerPhaseRef.current = snapshot.phase;
       roomFinalizedKeyRef.current = '';
+      hostSpinLockRef.current = false;
+      pendingSpinRevealRef.current = null;
+      hostCountdownAnchorRef.current = null;
+      spectatorCodeRef.current = specCode;
       setRoomCode(ownerCode);
       setSpectatorCode(specCode);
       setRoomCountStartedAtMs(snapshot.countStartedAtMs ?? null);
@@ -1601,6 +1606,7 @@ export default function App() {
       if (canStart) setActiveTab('live');
       return;
     }
+    setCreateRoomError('');
     setRoomModalOpen(true);
   };
 
